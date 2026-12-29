@@ -53,6 +53,24 @@ def _background(rgb: np.ndarray) -> np.ndarray:
     return np.clip(full, 1, 255).astype(np.float32)
 
 
+def _drop_smudges(alpha: np.ndarray) -> np.ndarray:
+    """Clear faint marks that touch no solid ink, such as a seam left by the
+    background. Pale areas inside the artwork touch solid ink and stay."""
+    step = max(1, max(alpha.shape) // 512)
+    rows, cols = (-(-n // step) for n in alpha.shape)
+    padded = np.pad(alpha, ((0, rows * step - alpha.shape[0]), (0, cols * step - alpha.shape[1])))
+    peak = padded.reshape(rows, step, cols, step).max(axis=(1, 3))
+    marked, kept = peak > 0, peak > 0.9
+    while True:
+        p = np.pad(kept, 1)
+        grown = marked & (p[1:-1, 1:-1] | p[:-2, 1:-1] | p[2:, 1:-1] | p[1:-1, :-2] | p[1:-1, 2:])
+        if (grown == kept).all():
+            break
+        kept = grown
+    mask = np.repeat(np.repeat(kept, step, axis=0), step, axis=1)
+    return alpha * mask[:alpha.shape[0], :alpha.shape[1]]
+
+
 def prepare(data: bytes, target: int = TARGET_PIXELS) -> bytes:
     """Return a transparent PNG, target pixels on its longer side."""
     img = Image.open(io.BytesIO(data)).convert("RGB")
@@ -66,6 +84,7 @@ def prepare(data: bytes, target: int = TARGET_PIXELS) -> bytes:
 
     ink = 255 - rgb.min(axis=2)
     alpha = np.clip((ink - _INK_START) / (_INK_SOLID - _INK_START), 0, 1)
+    alpha = _drop_smudges(alpha)
     # Take the white back out of half-covered edge pixels, so no pale rim is left.
     a = np.maximum(alpha, 0.05)[..., None]
     color = np.clip((rgb - 255 * (1 - a)) / a, 0, 255)

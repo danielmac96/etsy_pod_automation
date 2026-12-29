@@ -40,6 +40,16 @@ def test_prepare_removes_background_and_enlarges(vignette):
     assert a == 255 and max(r, g, b) < 40
 
 
+def test_prepare_drops_faint_seams_but_keeps_pale_art():
+    img = Image.open(io.BytesIO(design()))
+    draw = ImageDraw.Draw(img)
+    draw.line((470, 40, 470, 470), fill=(215, 215, 215), width=2)     # seam
+    draw.ellipse((196, 196, 316, 316), fill=(255, 205, 205))          # pale fill in the ring
+    out = open_rgba(prepare(png(img), 1024))
+    assert out.crop((900, 0, 1024, 1024)).getchannel("A").getextrema() == (0, 0)
+    assert out.getpixel((512, 512))[3] > 0
+
+
 def test_prepared_design_looks_the_same_on_white():
     before = design(ink=(200, 60, 40))
     after = Image.open(io.BytesIO(on_white(prepare(before, 1024), 512)))
