@@ -37,4 +37,6 @@ def get_etsy_client(
     if cache_dir is None:
         cache_dir = Path("etsy_cache")
     logger.info("Etsy backend: REST")
-    return EtsyClient(api_key=api_key, cache_dir=cache_dir, rps=rps)
+    return EtsyClient(api_key=api_key,
+                      shared_secret=os.environ.get("ETSY_SHARED_SECRET", ""),
+                      cache_dir=cache_dir, rps=rps)

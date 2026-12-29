@@ -15,6 +15,7 @@ from typing import Any, Callable, Iterable
 
 from src.schemas import EtsyListing
 from src.db import EtsyListingRow, EtsyProbe, Theme
+from src.etsy_client import EtsyAuthError
 
 PROBES_PER_THEME = 3
 LISTINGS_PER_PROBE_DEFAULT = 50
@@ -112,6 +113,9 @@ def run_probes(
     Returns a list of `(EtsyProbe, [EtsyListingRow, ...])` tuples — one per
     (probe, sort_mode) combination. Caller is responsible for inserting these
     via `db.insert_probe` + `db.insert_listings`.
+
+    A search that fails keeps its row, with the reason in `error`. Refused
+    credentials raise EtsyAuthError instead, because no later search can work.
     """
     out: list[tuple[EtsyProbe, list[EtsyListingRow]]] = []
     for p in probes:
@@ -132,9 +136,9 @@ def run_probes(
                     raw_response_path=res.raw_response_path,
                 )
                 rows = [_to_listing_row(L, probe_id) for L in res.listings]
+            except EtsyAuthError:
+                raise
             except Exception as e:
-                # Persist the failed probe row anyway so the analytical layer
-                # can see we tried; downstream just sees empty listings.
                 probe_row = EtsyProbe(
                     probe_id=probe_id,
                     theme_id=theme.theme_id,
@@ -144,6 +148,7 @@ def run_probes(
                     listings_returned=0,
                     cache_hit=False,
                     raw_response_path=None,
+                    error=f"{type(e).__name__}: {e}"[:500],
                 )
                 rows = []
                 # Surface the error to stdout for the orchestrator's log
