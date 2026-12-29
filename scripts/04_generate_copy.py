@@ -18,6 +18,7 @@ PROJECT_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 from src.gemini_client import generate_json
 from src import db
+from src.quality.checks import clean_tags, clean_title, with_disclosures
 
 load_dotenv()
 
@@ -43,17 +44,17 @@ Design prompt: {prompt}
 Design category: {category}
 
 Write Etsy product copy for this shirt. Return JSON with EXACTLY these keys:
-- title: Etsy listing title, ≤140 chars, SEO-aware, natural language, no ALL CAPS
-- description: 3-4 sentence product description — open with the joke, describe the shirt (soft unisex tee, makes a great gift), name the audience, close with a call to action
-- tags: array of EXACTLY 13 Etsy search tags, each ≤20 chars, no duplicates, mix broad and niche."""
+- title: Etsy listing title, under 15 words and ≤140 chars. Say what the item is first, then its key details. Natural language, no repeated words, no ALL CAPS
+- description: 3-4 sentence product description — open with the joke, describe the shirt (soft unisex tee, makes a great gift), name the audience, close with a call to action. Never call it handmade or hand-drawn
+- tags: array of EXACTLY 13 Etsy search tags, each ≤20 chars, letters, numbers and spaces only, no duplicates, mix broad and niche.
+
+Do not use brand names, trademarks, celebrity names, song lyrics or movie quotes anywhere."""
 
     data = generate_json(client, gemini_prompt, schema=COPY_SCHEMA)
-    raw_tags = data.get("tags", []) or []
-    tags = [str(t) for t in raw_tags[:13]]
     return {
-        "title": str(data.get("title", ""))[:140],
-        "description": str(data.get("description", "")),
-        "tags": tags,
+        "title": clean_title(str(data.get("title", ""))),
+        "description": with_disclosures(str(data.get("description", ""))),
+        "tags": clean_tags(data.get("tags")),
     }
 
 

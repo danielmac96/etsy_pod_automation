@@ -10,6 +10,7 @@ import pytest
 import requests
 
 from src import db, printify, publishing
+from src.quality.service import content_hash
 
 SHOP = "123"
 TAGS = ["gym shirt", "office humor"]
@@ -111,9 +112,15 @@ def add_product(conn, fake, pid="abc123", status="approved", **printify_over):
     db.lineage_set_prompt_status(conn, lid, "approved")
     db.lineage_set_image_status(conn, lid, "approved")
     db.lineage_set_draft_status(conn, lid, "drafted")
+    set_check(conn, lid, "pass", "ok")
     if status != "unreviewed":
         db.lineage_set_publish_status(conn, lid, status)
     return lid
+
+
+def set_check(conn, lid, severity, message):
+    db.replace_product_checks(conn, lid, content_hash(db.lineage_get(conn, lid)),
+                              [("title", severity, message)])
 
 
 def lineage(conn, lid):
@@ -304,12 +311,19 @@ def test_unsaved_copy_blocks_publish(conn, fake, client):
     assert "title" in result.problems[0]["message"]
 
 
-def test_quality_blockers_stop_publish(conn, fake, client, monkeypatch):
-    lid = add_product(conn, fake)
-    monkeypatch.setattr(publishing, "_quality_blockers", lambda c, l: ["trademark in title"])
+def test_failed_check_stops_publish(conn, fake, client):
+    lid = add_product(conn, fake, title="Old")
+    set_check(conn, lid, "fail", "trademark in title")
     result = publishing.run(conn, client)
-    assert fake.publish_calls == [] and state(conn, lid) is None
+    assert fake.publish_calls == [] and fake.updates == [] and state(conn, lid) is None
     assert result.problems[0]["message"] == "trademark in title"
+
+
+def test_unchecked_product_is_not_published(conn, fake, client):
+    lid = add_product(conn, fake)
+    db.replace_product_checks(conn, lid, "older version", [("title", "pass", "ok")])
+    result = publishing.run(conn, client)
+    assert fake.publish_calls == [] and "have not run" in result.problems[0]["message"]
 
 
 def test_two_designs_cannot_publish_the_same_printify_product(conn, fake, client):

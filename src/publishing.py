@@ -4,6 +4,7 @@ Rules this module enforces:
 
 * Only a product a person approved at the final check is published. Approval is
   re-read in the same transaction that claims the product.
+* The policy and quality checks must have passed on the current version.
 * Etsy gets exactly the approved title, description, tags and price.
 * The claim is written before the publish request. If the reply is lost, the
   product stays 'sent' and is never sent again automatically.
@@ -13,7 +14,6 @@ Rules this module enforces:
 from __future__ import annotations
 
 import html
-import importlib.util
 import json
 import re
 from dataclasses import dataclass, field
@@ -21,12 +21,12 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
-from src import db, printify
+from src import db, printify, quality
 
 MAX_ATTEMPTS = 5
 CONFIRM_WITHIN = timedelta(hours=2)
 REVIEWED_FIELDS = ("etsy_title", "etsy_description", "etsy_tags_json", "price_cents",
-                   "image_url", "mockup_urls_json", "printify_draft_url")
+                   "prompt_text", "image_url", "mockup_urls_json", "printify_draft_url")
 
 
 class StopRun(Exception):
@@ -177,15 +177,6 @@ def _approved_payload(product: dict, row) -> dict:
     }
 
 
-def _quality_blockers(conn, lineage_id: str) -> list[str]:
-    # The quality checks ship separately. Once the package exists, an error in
-    # it must stop the publish, so only its absence is tolerated.
-    if importlib.util.find_spec("src.quality") is None:
-        return []
-    from src.quality import publish_blockers
-    return list(publish_blockers(conn, lineage_id))
-
-
 # ── publishing ────────────────────────────────────────────────────────────────
 
 def _describe(e: requests.RequestException) -> str:
@@ -220,6 +211,11 @@ def _publish_one(conn, client: "printify.Client", row) -> tuple[str, str | None]
     if other:
         return "blocked", "another design already uses this Printify product"
 
+    # _claim refuses the product if anything checked here changes afterwards.
+    blockers = quality.publish_blockers(conn, lid)
+    if blockers:
+        return "blocked", "; ".join(blockers)
+
     try:
         product = client.get_product(product_id)
         linked = bool(printify.external_of(product))
@@ -235,9 +231,6 @@ def _publish_one(conn, client: "printify.Client", row) -> tuple[str, str | None]
         permanent = _status(e) is not None and _status(e) < 500
         return _record_failure(conn, row, product_id, msg, permanent=permanent), msg
 
-    blockers = _quality_blockers(conn, lid)
-    if blockers:
-        return "blocked", "; ".join(blockers)
     try:
         if not _claim(conn, row, product_id):
             return "sent", None
