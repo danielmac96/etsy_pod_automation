@@ -86,9 +86,12 @@ Two passes against `pod.db`:
 - **Writes:** UPDATE on `lineage`, INSERT into `listing_stats`
 - **APIs:** Etsy v3
 
+### Print files and shirt colors (`src/print_prep.py`)
+`03` removes the background and enlarges each design to 4096 px before uploading it. This runs locally and is free. If the background is not plain and light, the original is uploaded and the transparency check blocks it. `06` offers each product only on the colors in `POD_VARIANT_COLORS` where the design can be seen, so black lettering is not sold on black shirts.
+
 ### `09_quality_checks.py` — policy and quality checks
 Runs after 06 and before the final human check, on every unpublished product whose checks are missing, out of date, or could not run (`--recheck` for all). Logic is in `src/quality/`: `checks.py` (pure rules), `terms.py` (blocked and ambiguous brand names), `service.py` (runs and stores), `panel.py` (Streamlit view).
-- **Checks:** AI and production partner disclosure, title and tag limits, brand names and slogans, image text against the slogan, resolution and transparency. They read `pod.db`, which is what gets published.
+- **Checks:** AI and production partner disclosure, title and tag limits, brand names and slogans, image text against the slogan, resolution, transparency, and shirt colors. They read `pod.db`, which is what gets published.
 - **Severities:** `warn` never blocks. `fail` and `error` (a check could not run) block.
 - **Gate:** call `src.quality.publish_blockers(conn, lineage_id)` right before publishing. A non-empty list means do not publish. A product that changed since its check is blocked.
 - **Reads:** `pod.db`, `GEMINI_API_KEY`, `ETSY_PRODUCTION_PARTNER_CONFIRMED`, `POD_PRINT_WIDTH_IN`, `POD_PRINT_SCALE`, `POD_VARIANT_COLORS`

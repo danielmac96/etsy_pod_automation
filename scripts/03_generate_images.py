@@ -4,7 +4,8 @@ Each image costs money, so progress is saved to pod.db as it happens:
 
   1. The generator's URL is saved as soon as the image exists. If anything
      after that fails, the next run resumes from it and does not pay again.
-  2. The ImgBB URL is saved as soon as the upload succeeds.
+  2. The background is removed and the image enlarged for print, locally and
+     for free. The ImgBB URL is saved as soon as that upload succeeds.
   3. Gemini scores print-readiness. An image scoring at or below
      AUTO_REJECT_IMAGE_MAX_SCORE is rejected; the rest stay 'unreviewed'.
 
@@ -27,6 +28,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from src import db
 from src.config import image_reject_max_score
 from src.gemini_client import generate_json
+from src.print_prep import CannotPrepare, prepare
 
 load_dotenv()
 
@@ -87,6 +89,19 @@ def save_locally(image_url: str, filename: str) -> Path:
     return local_path
 
 
+def make_print_file(local_path: Path) -> Path:
+    """Transparent, print-size copy. Falls back to the original, which the
+    quality checks then block, so a paid image is never lost."""
+    try:
+        data = prepare(local_path.read_bytes())
+    except (CannotPrepare, OSError) as e:
+        print(f"::warning::Could not remove the background: {describe_error(e)}")
+        return local_path
+    print_path = local_path.with_name(f"{local_path.stem}_print.png")
+    print_path.write_bytes(data)
+    return print_path
+
+
 def upload_to_imgbb(local_path: Path) -> str:
     for attempt in range(1, UPLOAD_ATTEMPTS + 1):
         try:
@@ -145,7 +160,7 @@ def process(conn, gemini, row) -> dict:
             db.lineage_upsert(conn, lineage_id, generated_image_url=None)
         raise HostingError(f"image download failed, {describe_error(e)}") from None
 
-    image_url = upload_to_imgbb(local_path)
+    image_url = upload_to_imgbb(make_print_file(local_path))
     db.lineage_upsert(conn, lineage_id, image_url=image_url)
 
     score, feedback = screen_image(gemini, local_path, prompt_text)

@@ -20,7 +20,7 @@ TAGS = [f"gym tag {i}" for i in range(13)]
 
 def image(size=3600, background=(0, 0, 0, 0), fmt="PNG") -> bytes:
     img = Image.new("RGBA", (size, size), background)
-    img.paste((200, 0, 0, 255), (size // 4, size // 4, size // 2, size // 2))
+    img.paste((230, 90, 60, 255), (size // 4, size // 4, size // 2, size // 2))
     out = io.BytesIO()
     (img if fmt == "PNG" else img.convert("RGB")).save(out, fmt)
     return out.getvalue()
@@ -133,23 +133,46 @@ def test_protected_phrases(text, severity):
 
 # ── image ─────────────────────────────────────────────────────────────────────
 
-def test_expected_text():
-    assert c.expected_text(PROMPT) == "INBOX: OVERLOAD / BENCH: RELOAD"
-    assert c.expected_text("bold text reads 'DON'T SKIP Q4', flat") == "DON'T SKIP Q4"
-    assert c.expected_text("a barbell", "Lift More") == "Lift More"
+@pytest.mark.parametrize("prompt,slogan,labels", [
+    (PROMPT, "INBOX: OVERLOAD / BENCH: RELOAD", ""),
+    ("bold text reads 'THESE REPS CAN'T.', flat", "THESE REPS CAN'T.", ""),
+    ("with bold text 'MY 'ACTIVE LISTENING' POSTURE', flat", "MY 'ACTIVE LISTENING' POSTURE", ""),
+    ("text reads 'My 'rest day' is code for 'I need to lie down'', flat",
+     "My 'rest day' is code for 'I need to lie down'", ""),
+    ('a person\'s desk, text that reads "ADVICE (Aka \'Coaching\')". Flat', "ADVICE (Aka 'Coaching')", ""),
+    ("a stack of 'TO-DO' papers, text reads 'DELOAD WEEK', flat", "DELOAD WEEK", "TO-DO"),
+    ("a split design, 'WORK' beside 'GYM LIFE'", "GYM LIFE", "WORK"),
+])
+def test_expected_text(prompt, slogan, labels):
+    assert c.expected_text(prompt) == c.Expected(slogan, labels)
+
+
+def test_expected_text_falls_back_to_the_headline():
+    assert c.expected_text("a barbell", "Lift More") == c.Expected("Lift More")
     assert c.expected_text("a barbell") is None
 
 
 @pytest.mark.parametrize("seen,severity", [
     ("Inbox overload bench reload", c.PASS),
-    ("IN BOX OVERLOAD BENCH RELOAD", c.PASS),
+    ("IN BOX OVERLOAD BENCH RELOAD", c.WARN),
     ("INBOX OVERLAOD BENCH RELOAD", c.FAIL),
     ("INBOX OVERLOAD BENCH", c.FAIL),
     ("", c.FAIL),
     ("INBOX OVERLOAD BENCH RELOAD EST 1999", c.WARN),
 ])
 def test_image_text(seen, severity):
-    assert one(c.check_image_text("INBOX: OVERLOAD / BENCH: RELOAD", seen)).severity == severity
+    expected = c.Expected("INBOX: OVERLOAD / BENCH: RELOAD")
+    assert one(c.check_image_text(expected, seen)).severity == severity
+
+
+@pytest.mark.parametrize("seen,severity", [
+    ("SAME FOCUS DIFFERENT FUEL PRE-WORKOUT PRE-DEADLINE", c.PASS),
+    ("SAME FOCUS DIFFERENT FUEL PRE WOROUT PRE-DEADLINE", c.FAIL),  # a real design
+    ("SAME FOCUS DIFFERENT FUEL", c.WARN),
+])
+def test_image_labels(seen, severity):
+    expected = c.Expected("SAME FOCUS, DIFFERENT FUEL", "PRE-WORKOUT / PRE-DEADLINE")
+    assert one(c.check_image_text(expected, seen)).severity == severity
 
 
 def file_severities(data, colors=("Black", "White"), width=9.6):

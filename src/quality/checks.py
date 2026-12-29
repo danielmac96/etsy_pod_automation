@@ -12,6 +12,7 @@ Each check returns a list of Findings. Rules verified December 2026:
 """
 from __future__ import annotations
 
+import difflib
 import io
 import re
 import unicodedata
@@ -238,30 +239,73 @@ def check_protected_phrases(texts: dict[str, str]) -> list[Finding]:
 
 # ── text in the image ─────────────────────────────────────────────────────────
 
-_QUOTED = re.compile(r"(?<!\w)['\"“‘](.+?)['\"”’](?!\w)")
+_INTRO = re.compile(r"\b(?:reads|reading|text|typography)\s*:?\s*$", re.IGNORECASE)
 
 
-def expected_text(prompt: str, headline: str | None = None) -> str | None:
-    """The slogan the image should show: the quoted text in the prompt, else the
-    brief's headline."""
-    quoted = [q for q in _QUOTED.findall(prompt or "") if any(c.isalpha() for c in q)]
-    return " / ".join(quoted) or (headline or "").strip() or None
+@dataclass(frozen=True)
+class Expected:
+    slogan: str          # must appear in the image
+    labels: str = ""     # other quoted words, such as "a mug labeled 'COFFEE'"
 
 
-def check_image_text(expected: str | None, seen: str) -> list[Finding]:
+def _quoted(prompt: str) -> list[tuple[int, str]]:
+    """(position, text) of each outermost quotation. Handles quotes inside
+    quotes and apostrophes: 'MY 'ACTIVE LISTENING' POSTURE', 'CAN'T STOP'."""
+    out, depth, start = [], 0, 0
+    for i, ch in enumerate(prompt):
+        if ch not in "'\"“”‘’":
+            continue
+        before = i > 0 and prompt[i - 1].isalnum()
+        after = i + 1 < len(prompt) and (prompt[i + 1].isalnum() or prompt[i + 1] in "'\"(#$")
+        if before and i + 1 < len(prompt) and prompt[i + 1].isalnum():
+            continue  # apostrophe
+        if not before and after and (i == 0 or prompt[i - 1] in " (\n'\"“‘"):
+            if depth == 0:
+                start = i
+            depth += 1
+        elif depth:
+            depth -= 1
+            if depth == 0:
+                out.append((start, prompt[start + 1:i]))
+    return out
+
+
+def expected_text(prompt: str, headline: str | None = None) -> Expected | None:
+    """The words the image should show: the quoted text in the prompt, else the
+    brief's headline. None when neither says."""
+    prompt = prompt or ""
+    quotes = [(at, q) for at, q in _quoted(prompt) if words_of(q)]
+    if not quotes:
+        headline = (headline or "").strip()
+        return Expected(headline) if headline else None
+    slogans = ([q for q in quotes if _INTRO.search(prompt[:q[0]])]
+               or [max(quotes, key=lambda q: len(q[1]))])
+    return Expected(" / ".join(q for _, q in slogans),
+                    " / ".join(q for at, q in quotes if (at, q) not in slogans))
+
+
+def check_image_text(expected: Expected | None, seen: str) -> list[Finding]:
     if not expected:
         return [Finding("image_text", WARN,
                         f'The intended slogan is unknown. The image reads: "{seen}".')]
-    want, got = words_of(expected), words_of(seen)
-    missing = [w for w in dict.fromkeys(want) if want.count(w) > got.count(w)]
-    extra = [w for w in dict.fromkeys(got) if w not in want]
+    slogan, labels, got = words_of(expected.slogan), words_of(expected.labels), words_of(seen)
+    extra = [w for w in dict.fromkeys(got) if w not in slogan + labels]
     # Compare without spaces too, so "work out" read as "workout" is no failure.
-    if missing and "".join(want) != "".join(got):
+    joined = "".join(got)
+    missing = ([] if "".join(slogan) in joined else
+               [w for w in dict.fromkeys(slogan) if slogan.count(w) > got.count(w)])
+    absent = [w for w in dict.fromkeys(labels) if w not in got and w not in joined]
+    misspelled = [f'"{near[0]}" should be "{w}"' for w in absent
+                  if len(w) > 3 and (near := difflib.get_close_matches(w, extra, 1, 0.75))]
+    if missing or misspelled:
+        detail = f" ({', '.join(misspelled)})" if misspelled else ""
+        want = " / ".join(t for t in (expected.slogan, expected.labels) if t)
         return [Finding("image_text", FAIL,
-                        f'The image text looks wrong. Expected "{expected}", image reads "{seen}".')]
-    if extra and not missing:
-        return [Finding("image_text", WARN,
-                        f"The image has extra words: {', '.join(extra)}.")]
+                        f'The image text looks wrong{detail}. Expected "{want}", image reads "{seen}".')]
+    notes = ([f"has extra words: {', '.join(extra)}"] if extra else []) + (
+        [f"does not show: {', '.join(absent)}"] if absent else [])
+    if notes:
+        return [Finding("image_text", WARN, f"The image {' and '.join(notes)}.")]
     return [Finding("image_text", PASS, "The image text matches the slogan.")]
 
 
@@ -310,3 +354,15 @@ def check_image_file(data: bytes, *, print_width_in: float, colors: list[str]) -
         bg = Finding("transparency", WARN,
                      "The background is not transparent. A box may show on white shirts.")
     return [file_finding, res, bg]
+
+
+def check_shirt_colors(wanted: list[str], readable: list[str]) -> list[Finding]:
+    hidden = [c.strip() for c in wanted if c.strip() and c.strip() not in readable]
+    if not readable:
+        return [Finding("shirt_colors", FAIL,
+                        f"The design can't be seen on any shirt color ({', '.join(hidden)}).")]
+    if hidden:
+        return [Finding("shirt_colors", WARN,
+                        f"Sold on {', '.join(readable)} only. The design can't be seen on "
+                        f"{', '.join(hidden)}.")]
+    return [Finding("shirt_colors", PASS, "The design can be seen on every shirt color.")]

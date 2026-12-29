@@ -210,6 +210,20 @@ def test_failed_upload_resumes_without_paying_twice(conn, images, monkeypatch, c
     assert row(conn, lid)["image_url"] == "https://ibb.test/a.png"
 
 
+def test_uploads_the_print_file(conn, images, monkeypatch, tmp_path):
+    script = load_script("03_generate_images.py")
+    source = tmp_path / "a.png"
+    source.write_bytes(b"design")
+    monkeypatch.setattr(script, "prepare", lambda data: data + b" ready")
+    assert script.make_print_file(source).read_bytes() == b"design ready"
+    assert source.read_bytes() == b"design"  # the paid original stays
+
+    def refuse(_):
+        raise script.CannotPrepare("dark background")
+    monkeypatch.setattr(script, "prepare", refuse)
+    assert script.make_print_file(source) == source
+
+
 def test_one_bad_prompt_does_not_stop_the_rest(conn, images, monkeypatch):
     ids = approved(conn, 3)
     run = images.fal_client.run

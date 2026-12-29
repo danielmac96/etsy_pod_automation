@@ -8,7 +8,8 @@ published here.
 Product economics are user-defined via env (see .env.example):
   PRINTIFY_BLUEPRINT_ID / PRINTIFY_PRINT_PROVIDER_ID — catalog choice
   POD_PRICE_CENTS                                    — retail price per variant
-  POD_VARIANT_COLORS / POD_VARIANT_SIZES             — the enabled color × size grid
+  POD_VARIANT_COLORS / POD_VARIANT_SIZES             — the enabled color × size grid;
+                                                       a design skips colors it can't be seen on
   POD_PRINT_SCALE                                    — front print-area scale (0–1)
 """
 import json
@@ -24,6 +25,7 @@ PROJECT_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 from src import db
 from src import printify
+from src.print_prep import readable_colors
 
 load_dotenv()
 
@@ -113,6 +115,20 @@ for row in candidates:
         print(f"Skip {lineage_id[:8]}: missing image_url")
         continue
 
+    try:
+        image = requests.get(img_url, timeout=60)
+        image.raise_for_status()
+        colors = readable_colors(image.content, VARIANT_COLORS)
+    except (requests.RequestException, OSError) as e:
+        print(f"::warning::Skip {lineage_id[:8]}: design could not be read ({type(e).__name__})")
+        continue
+    variants = printify.select_variants(
+        all_variants, colors=colors, sizes=VARIANT_SIZES, price_cents=PRICE_CENTS)
+    if not variants:
+        print(f"::warning::Skip {lineage_id[:8]}: the design can't be seen on any of "
+              f"{', '.join(VARIANT_COLORS)}")
+        continue
+
     safe_name = "".join(c if c.isalnum() or c in " -_" else "_" for c in etsy_title)[:80]
 
     img_upload = requests.post(
@@ -136,7 +152,7 @@ for row in candidates:
         tags=etsy_tags,
         blueprint_id=BLUEPRINT_ID,
         print_provider_id=PRINT_PROVIDER_ID,
-        variants=enabled_variants,
+        variants=variants,
         image_id=printify_image_id,
         print_scale=PRINT_SCALE,
     )

@@ -1,6 +1,7 @@
 """No item gets past either human check without an approval."""
 from __future__ import annotations
 
+import io
 import json
 import runpy
 import sys
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 import requests
+from PIL import Image
 
 from src import db, printify
 
@@ -236,22 +238,36 @@ def test_script_06_saves_mockups_for_new_and_old_drafts(conn, monkeypatch):
     db.lineage_upsert(conn, new, image_url="https://img/d.png", etsy_title="New Tee",
                       etsy_description="Soft.", etsy_tags_json='["gym", "GYM"]')
 
+    image = Image.new("RGBA", (64, 64))
+    image.paste((0, 0, 0, 255), (16, 16, 48, 48))
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG")
+    dark_design = buffer.getvalue()
+    created = []
+
     def reply(body):
         return SimpleNamespace(ok=True, raise_for_status=lambda: None, json=lambda: body)
 
     def get(url, **k):
         if "variants.json" in url:
-            return reply({"variants": [{"id": 1, "title": "Black / S"}]})
+            return reply({"variants": [{"id": 1, "title": "Black / S"},
+                                       {"id": 2, "title": "White / S"}]})
+        if url == "https://img/d.png":
+            return SimpleNamespace(raise_for_status=lambda: None, content=dark_design)
         return reply(PRODUCT)
 
     def post(url, **k):
         assert "publish" not in url
+        if "uploads" not in url:
+            created.append(k["json"])
         # The create response has no mockups yet, so the script fetches them.
         return reply({"id": "img"} if "uploads" in url else {**PRODUCT, "images": []})
 
     monkeypatch.setattr(requests, "get", get)
     monkeypatch.setattr(requests, "post", post)
     _run("06_printify_upload.py")
+    # Black art can't be seen on a black shirt, so only white is offered.
+    assert [[v["id"] for v in p["variants"]] for p in created] == [[2]]
 
     rows = {r["lineage_id"]: r for r in db.lineage_pending_for_stage(conn, "publish_review")}
     assert set(rows) == {old, new}
