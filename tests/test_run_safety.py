@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -12,6 +13,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import requests
+from PIL import Image
 
 from src import db, etsy_auth
 from src.etsy_client import EtsyAuthError, EtsyClient
@@ -263,6 +265,11 @@ def test_expired_image_is_generated_again_next_run(conn, images, monkeypatch):
 @pytest.mark.parametrize("score, status", [(2, "rejected"), (9, "unreviewed")])
 def test_quality_screen(conn, images, monkeypatch, score, status):
     (lid,) = approved(conn, 1)
+    design = response(200)
+    out = io.BytesIO()
+    Image.new("RGBA", (64, 64)).save(out, "PNG")
+    design._content = out.getvalue()
+    monkeypatch.setattr(images.requests, "get", lambda url, **k: design)
     monkeypatch.setenv("GEMINI_API_KEY", "g")
     monkeypatch.setattr(images, "generate_json", lambda *a, **k: {"score": score, "issues": ["x"]})
     images.main()

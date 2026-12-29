@@ -23,9 +23,10 @@ research_runs → themes → etsy_probes → etsy_listings → concepts → desi
 
 - **`pod.db` (SQLite)** — sole system of record: analytical brain + human approval state. Eight tables capture the unbroken chain from theme → published listing → weekly stats deltas. Committed to git by every workflow so state survives across runs.
 - **Local Streamlit app** (`scripts/approve_app.py`) — the only human UI (both checks, listings and stats)
-- **Gemini 2.5 Flash** — themes, probes, concepts, synthesis, copy
+- **Gemini 4 Carbon** — themes, probes, concepts, synthesis, copy
 - **Etsy v3 (REST or MCP) + Printify v1** — market data + draft creation
-- **FAL.ai (Ideogram v3) + ImgBB** — image generation + hosting
+- **FAL.ai (Ideogram 4.6) + ImgBB** — image generation + hosting
+- The model for each step is a setting: see `src/models.py`
 
 ## Quickstart
 

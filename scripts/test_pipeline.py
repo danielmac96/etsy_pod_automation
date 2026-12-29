@@ -260,6 +260,7 @@ def dry_run_01():
     import random
     from google import genai as _genai
     from src.gemini_client import generate_json
+    from src.models import model_for
     from src.etsy_factory import get_etsy_client
 
     api_key = os.environ.get("GEMINI_API_KEY", "")
@@ -282,7 +283,7 @@ Examples: {json.dumps(random.sample(SEED_THEMES, 4))}
 Return ONLY a JSON array of 5 theme name strings."""
 
     info("Calling Gemini for sample themes...")
-    themes = generate_json(gemini, prompt)
+    themes = generate_json(gemini, prompt, model=model_for("research"))
     blank()
     ok(f"Gemini returned {len(themes)} sample themes")
     for t in themes:
@@ -312,6 +313,7 @@ def dry_run_02():
 
     from google import genai as _genai
     from src.gemini_client import generate_json
+    from src.models import model_for
 
     api_key = os.environ.get("GEMINI_API_KEY", "")
     if not api_key:
@@ -342,7 +344,7 @@ Must include: a specific joke or relatable moment, the shirt slogan in quotes, a
 (flat vector, bold typography, two colors, screen print ready, pure white background).
 
 Return ONLY a JSON string (a single string, not an array)."""
-        result = generate_json(gemini, prompt)
+        result = generate_json(gemini, prompt, model=model_for("prompts"))
         if isinstance(result, list):
             result = result[0]
         print(f"     \033[1m[{category}]\033[0m")
@@ -355,6 +357,7 @@ def dry_run_04():
 
     from google import genai as _genai
     from src.gemini_client import generate_json
+    from src.models import model_for
 
     api_key = os.environ.get("GEMINI_API_KEY", "")
     if not api_key:
@@ -395,7 +398,7 @@ Write Etsy product copy. Return a JSON object with exactly these keys:
 
 Return ONLY valid JSON, no explanation, no markdown."""
     info("Calling Gemini...")
-    data = generate_json(gemini, gemini_prompt)
+    data = generate_json(gemini, gemini_prompt, model=model_for("copy"))
 
     blank()
     ok(f"Title  ({len(data.get('title', ''))} chars):")

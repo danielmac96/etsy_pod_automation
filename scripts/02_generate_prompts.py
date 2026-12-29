@@ -10,6 +10,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 from src.gemini_client import generate_json
+from src.models import model_for
 from src import db
 
 load_dotenv()
@@ -158,7 +159,7 @@ Good format examples:
 
 Return ONLY a JSON array of {PROMPTS_PER_CATEGORY} strings, no explanation."""
 
-    prompts = generate_json(client, prompt)
+    prompts = generate_json(client, prompt, model=model_for("prompts"))
 
     out: list[dict] = []
     for i, p in enumerate(prompts):

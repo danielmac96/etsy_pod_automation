@@ -29,6 +29,7 @@ PROJECT_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.gemini_client import generate_json
+from src.models import model_for
 from src.schemas import (
     DesignBrief, DesignBriefContent, Evidence, ResearchRun,
 )
@@ -96,7 +97,7 @@ conn = db.connect(args.db_path)
 db.run_migrations(conn)
 
 gemini_client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-gen_fn = partial(generate_json, gemini_client, model="gemini-2.5-flash")
+gen_fn = partial(generate_json, gemini_client, model=model_for("research"))
 
 etsy = get_etsy_client(cache_dir=run_dir / "etsy_cache", rps=5.0)
 
@@ -147,6 +148,7 @@ config = {
     "listings_per_probe": args.listings_per_probe,
     "final_brief_count": args.final_count,
     "categories": CATEGORIES,
+    "model": model_for("research"),
     "dry_run": args.dry_run,
     "cold_start": bool(args.cold_start or signal.get("is_cold_start")),
 }

@@ -71,9 +71,32 @@ def _drop_smudges(alpha: np.ndarray) -> np.ndarray:
     return alpha * mask[:alpha.shape[0], :alpha.shape[1]]
 
 
+def _is_cut_out(img: Image.Image) -> bool:
+    """True when the generator already left the background transparent."""
+    if not img.has_transparency_data:
+        return False
+    alpha = np.asarray(img.convert("RGBA").getchannel("A"))
+    return (alpha < 16).mean() >= 0.01
+
+
+def _finish_cut_out(img: Image.Image, target: int) -> bytes:
+    """Keep the generator's own transparency, so white ink stays white ink."""
+    scale = target / max(img.size)
+    if scale > 1:
+        img = img.resize((round(img.width * scale), round(img.height * scale)), Image.LANCZOS)
+    alpha = _drop_smudges(np.asarray(img.getchannel("A"), np.float32) / 255)
+    img.putalpha(Image.fromarray((alpha * 255).round().astype(np.uint8)))
+    buffer = io.BytesIO()
+    img.save(buffer, "PNG")
+    return buffer.getvalue()
+
+
 def prepare(data: bytes, target: int = TARGET_PIXELS) -> bytes:
     """Return a transparent PNG, target pixels on its longer side."""
-    img = Image.open(io.BytesIO(data)).convert("RGB")
+    img = Image.open(io.BytesIO(data))
+    if _is_cut_out(img):
+        return _finish_cut_out(img.convert("RGBA"), target)
+    img = img.convert("RGB")
     scale = max(1.0, target / max(img.size))
     size = (round(img.width * scale), round(img.height * scale))
 

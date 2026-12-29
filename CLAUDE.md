@@ -50,7 +50,7 @@ Reads `design_briefs.json`, calls Gemini for 5 prompts × 5 categories, and inse
 Generates images for every prompt the user approved.
 - **Reads:** `pod.db` rows where `prompt_status='approved' AND image_url IS NULL` (via `lineage_pending_for_stage('image_gen')`)
 - **Writes:** `images/*.png` locally, uploads to ImgBB, UPDATEs `lineage.image_url` + `image_status='unreviewed'`, `images/results.json`, `notify_context.json`
-- **APIs:** FAL.ai (Ideogram v3), ImgBB
+- **APIs:** FAL.ai (`MODEL_IMAGE`), Gemini (`MODEL_VISION`), ImgBB
 
 ### `04_generate_copy.py`
 Generates Etsy product copy (title ≤140 chars, 3-4 sentence description, 13 tags ≤20 chars each) for every generated image that was not rejected. Uses the shared `gemini_client.generate_json` (JSON mode + model fallback chain).
@@ -196,8 +196,9 @@ streamlit run scripts/approve_app.py           # the human approval UI
 
 | Variable | Required By | Purpose |
 |---|---|---|
-| `GEMINI_API_KEY` | 01, 02, 04 | Google Gemini AI |
-| `FAL_KEY` | 03 | FAL.ai (Ideogram image gen) |
+| `GEMINI_API_KEY` | 01, 02, 03, 04, 09 | Google Gemini AI. The default model needs billing on the Google project |
+| `MODEL_RESEARCH`, `MODEL_PROMPTS`, `MODEL_COPY`, `MODEL_VISION`, `MODEL_IMAGE` | 01, 02, 04, 03 + 09, 03 (optional) | Model for each step. Defaults and supported image models are in `src/models.py`. In GitHub Actions, set them as repository variables |
+| `FAL_KEY` | 03 | FAL.ai (image generation) |
 | `IMGBB_API_KEY` | 03 | ImgBB image hosting |
 | `GMAIL_USER` | 05 | Gmail send address |
 | `GMAIL_APP_PASSWORD` | 05 | Gmail app password |
@@ -256,6 +257,6 @@ Migration `0002_local_approval.sql` renamed the historical `notion_page_id` colu
 - Python 3.11+, procedural scripts; classes only inside `src/` modules where state warrants it
 - HTTP calls via `requests`; always call `.raise_for_status()`
 - Secrets via `os.environ.get(...)` only — never hardcoded
-- Gemini calls go through `gemini_client.generate_json` (JSON mode + fallback chain)
+- Gemini calls go through `gemini_client.generate_json` (JSON mode + fallback chain), with `model=model_for("<step>")` from `src/models.py`
 - All pipeline scripts read pending work via `db.lineage_pending_for_stage(stage)` — never write a custom `WHERE prompt_status = ...` query in script code
 - Status writes go through `db.lineage_set_*` helpers (CHECK constraints reject typos)

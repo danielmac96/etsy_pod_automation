@@ -27,6 +27,7 @@ jobs:
         run: python scripts/01_research.py
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL_RESEARCH: ${{ vars.MODEL_RESEARCH }}
           ETSY_API_KEY: ${{ secrets.ETSY_API_KEY }}
           ETSY_SHARED_SECRET: ${{ secrets.ETSY_SHARED_SECRET }}
 
@@ -34,6 +35,7 @@ jobs:
         run: python scripts/02_generate_prompts.py
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL_PROMPTS: ${{ vars.MODEL_PROMPTS }}
 
       - name: Send prompt review email
         run: python scripts/05_notify.py

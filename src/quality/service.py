@@ -70,10 +70,11 @@ def read_image(data: bytes) -> dict:
     """Ask Gemini what the image shows. Raises when Gemini is unavailable."""
     from google import genai
     from src.gemini_client import generate_json
+    from src.models import model_for
 
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    return generate_json(client, _VISION_PROMPT, schema=_VISION_SCHEMA, temperature=0.0,
-                         image_bytes=data)
+    return generate_json(client, _VISION_PROMPT, model=model_for("vision"),
+                         schema=_VISION_SCHEMA, temperature=0.0, image_bytes=data)
 
 
 def _reason(e: Exception) -> str:

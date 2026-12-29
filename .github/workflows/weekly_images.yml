@@ -27,8 +27,10 @@ jobs:
         run: python scripts/03_generate_images.py
         env:
           FAL_KEY: ${{ secrets.FAL_KEY }}
+          MODEL_IMAGE: ${{ vars.MODEL_IMAGE }}
           IMGBB_API_KEY: ${{ secrets.IMGBB_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL_VISION: ${{ vars.MODEL_VISION }}
           AUTO_REJECT_IMAGE_MAX_SCORE: ${{ vars.AUTO_REJECT_IMAGE_MAX_SCORE || '3' }}
 
       - name: Save paid images right away
@@ -40,6 +42,7 @@ jobs:
         run: python scripts/04_generate_copy.py
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL_COPY: ${{ vars.MODEL_COPY }}
 
       - name: Create Printify drafts
         run: python scripts/06_printify_upload.py
@@ -51,6 +54,7 @@ jobs:
         run: python scripts/09_quality_checks.py
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL_VISION: ${{ vars.MODEL_VISION }}
           ETSY_PRODUCTION_PARTNER_CONFIRMED: ${{ vars.ETSY_PRODUCTION_PARTNER_CONFIRMED || '0' }}
 
       - name: Send notification

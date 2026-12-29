@@ -17,6 +17,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 from src.gemini_client import generate_json
+from src.models import model_for
 from src import db
 from src.quality.checks import clean_tags, clean_title, with_disclosures
 
@@ -50,7 +51,7 @@ Write Etsy product copy for this shirt. Return JSON with EXACTLY these keys:
 
 Do not use brand names, trademarks, celebrity names, song lyrics or movie quotes anywhere."""
 
-    data = generate_json(client, gemini_prompt, schema=COPY_SCHEMA)
+    data = generate_json(client, gemini_prompt, model=model_for("copy"), schema=COPY_SCHEMA)
     return {
         "title": clean_title(str(data.get("title", ""))),
         "description": with_disclosures(str(data.get("description", ""))),

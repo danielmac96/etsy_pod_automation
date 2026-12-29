@@ -4,8 +4,8 @@ Each image costs money, so progress is saved to pod.db as it happens:
 
   1. The generator's URL is saved as soon as the image exists. If anything
      after that fails, the next run resumes from it and does not pay again.
-  2. The background is removed and the image enlarged for print, locally and
-     for free. The ImgBB URL is saved as soon as that upload succeeds.
+  2. If needed, the background is removed and the image enlarged for print,
+     locally and for free. The ImgBB URL is saved as soon as that upload succeeds.
   3. Gemini scores print-readiness. An image scoring at or below
      AUTO_REJECT_IMAGE_MAX_SCORE is rejected; the rest stay 'unreviewed'.
 
@@ -28,7 +28,8 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from src import db
 from src.config import image_reject_max_score
 from src.gemini_client import generate_json
-from src.print_prep import CannotPrepare, prepare
+from src.models import IMAGE_MODELS, model_for
+from src.print_prep import CannotPrepare, on_white, prepare
 
 load_dotenv()
 
@@ -63,20 +64,8 @@ def describe_error(e: Exception) -> str:
 
 
 def generate_image(prompt: str) -> str:
-    result = fal_client.run(
-        "fal-ai/ideogram/v3",
-        arguments={
-            "prompt": (
-                f"Bold screen print graphic for apparel, flat illustration, "
-                f"{prompt}, "
-                f"isolated on pure white background, high contrast, "
-                f"no gradients, no shadows, no photography, no 3D"
-            ),
-            "aspect_ratio": "1:1",
-            "style": "DESIGN",
-            "rendering_speed": "QUALITY",
-        }
-    )
+    model = model_for("image")
+    result = fal_client.run(model, arguments=IMAGE_MODELS[model](prompt))
     return result["images"][0]["url"]
 
 
@@ -131,7 +120,8 @@ def screen_image(gemini, local_path: Path, prompt_text: str) -> tuple[float | No
         result = generate_json(
             gemini,
             SCREEN_PROMPT.format(prompt=prompt_text),
-            image_bytes=local_path.read_bytes(),
+            model=model_for("vision"),
+            image_bytes=on_white(local_path.read_bytes()),
             temperature=0.2,
         )
         issues = result.get("issues") or []
@@ -195,6 +185,9 @@ def main() -> None:
     missing = [k for k in ("FAL_KEY", "IMGBB_API_KEY") if not os.environ.get(k)]
     if missing:
         raise SystemExit(f"Set {' and '.join(missing)}")
+
+    # Stops here, before paying, if a model setting is wrong.
+    print(f"Models: {model_for('image')}, {model_for('vision')}")
 
     conn = db.connect(DB_PATH)
     db.run_migrations(conn)
