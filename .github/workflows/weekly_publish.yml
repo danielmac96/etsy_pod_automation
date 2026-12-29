@@ -23,7 +23,7 @@ jobs:
           python-version: '3.11'
       - run: pip install -r requirements.txt
 
-      - name: Publish approved Printify drafts to Etsy
+      - name: Publish approved products to Etsy
         run: python scripts/08_publish_etsy.py
         env:
           PRINTIFY_API_KEY: ${{ secrets.PRINTIFY_API_KEY }}

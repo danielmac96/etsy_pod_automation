@@ -1,97 +1,67 @@
-"""Publish approved Printify drafts to Etsy through the Printify API.
+"""Publish approved products to Etsy through Printify.
 
-This replaces the manual "open Printify, click Publish" step. Only products
-a person approved at the dashboard's final-product check are published;
-there is no switch to skip it.
+    python scripts/08_publish_etsy.py                     publish, then confirm
+    python scripts/08_publish_etsy.py --check-only        only confirm earlier sends
+    python scripts/08_publish_etsy.py --retry LINEAGE_ID  release a product that
+                                                          needs attention, then run
 
-After a successful publish, Printify creates the Etsy listing
-asynchronously; 07_track_stats.py auto-detects the listing URL by title
-on its next run and flips draft_status to 'published'.
+Only products a person approved at the final check are published. See
+src/publishing.py for how double publishing is prevented.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
 from pathlib import Path
 
-import requests
 from dotenv import load_dotenv
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = SCRIPT_DIR.parent
-sys.path.insert(0, str(SCRIPT_DIR))
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
-from src import db as pod_db
-from src import printify
-
-load_dotenv()
-
-PRINTIFY_KEY = os.environ["PRINTIFY_API_KEY"]
-SHOP_ID = os.environ["PRINTIFY_SHOP_ID"]
-DB_PATH = os.environ.get("POD_DB_PATH", "pod.db")
+from src import db, printify, publishing
 
 
-def main() -> None:
-    conn = pod_db.connect(DB_PATH)
-    pod_db.run_migrations(conn)
+def summarize(result: publishing.Result) -> str:
+    lines = [f"{len(result.live)} product(s) live on Etsy, {len(result.waiting)} waiting for "
+             f"Etsy, {len(result.problems)} with problems."]
+    lines += [f"Live: {i['etsy_title']} {i['etsy_listing_url']}" for i in result.live]
+    lines += [f"Waiting: {i['etsy_title']}" for i in result.waiting]
+    lines += [f"{'Will retry' if i['outcome'] == 'failed' else 'Not published'}: "
+              f"{i['etsy_title']} ({i['lineage_id']}): {i['message']}" for i in result.problems]
+    if result.stopped:
+        lines.append(f"Run stopped early: {result.stopped}")
+    return "\n".join(lines)
 
-    candidates = pod_db.lineage_pending_for_stage(conn, "publish")
-    published = 0
-    items: list[dict] = []
-    failures: list[str] = []
 
-    for row in candidates:
-        lineage_id = row["lineage_id"]
-        title = row["etsy_title"] or "(no title)"
-        product_id = printify.extract_product_id(row["printify_draft_url"])
-        if not product_id:
-            print(f"Skip {lineage_id[:8]}: cannot parse product id from "
-                  f"{row['printify_draft_url']!r}")
-            failures.append(title)
-            continue
-        try:
-            pod_db.lineage_assert_approved(conn, lineage_id, "publish")
-        except pod_db.ApprovalRequired as e:
-            print(f"Skip: {e}")
-            continue
-        try:
-            printify.publish_product(PRINTIFY_KEY, SHOP_ID, product_id)
-        except requests.HTTPError as e:
-            body = e.response.text[:300] if e.response is not None else ""
-            print(f"Publish failed for {lineage_id[:8]} ({title}): {e} {body}")
-            failures.append(title)
-            continue
-        pod_db.lineage_set_publish_status(conn, lineage_id, "published")
-        published += 1
-        items.append({
-            "lineage_id": lineage_id,
-            "etsy_title": title,
-            "printify_draft_url": row["printify_draft_url"],
-        })
-        print(f"Published to Etsy channel: {title} (product {product_id})")
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--retry", metavar="LINEAGE_ID")
+    args = parser.parse_args(argv)
 
-    conn.close()
+    load_dotenv()
+    client = printify.Client(os.environ["PRINTIFY_API_KEY"], os.environ["PRINTIFY_SHOP_ID"])
+    conn = db.connect(os.environ.get("POD_DB_PATH", "pod.db"))
+    try:
+        db.run_migrations(conn)
+        if args.retry and not publishing.reset_for_retry(conn, args.retry):
+            raise SystemExit(f"{args.retry} is not waiting for attention.")
+        result = publishing.run(conn, client, send=not args.check_only,
+                                wait_seconds=0 if args.check_only else 180)
+    finally:
+        conn.close()
 
-    detail = (
-        f"{published} design(s) sent to Etsy via Printify. "
-        f"Etsy listing URLs will be auto-detected by the next stats sync."
-    )
-    if failures:
-        detail += f" {len(failures)} failed: {', '.join(failures[:5])}."
-
-    with open("notify_context.json", "w") as f:
-        json.dump({
-            "count": published,
-            "stage": "published",
-            "detail": detail,
-            "items": items,
-        }, f)
-
-    # Always exit 0: a partial failure must not block the pod.db commit in CI,
-    # or already-published rows would be republished on the next run. Failures
-    # are surfaced in the notification email instead.
-    print(f"\nDone. {published}/{len(candidates)} published, {len(failures)} failed.")
+    detail = summarize(result)
+    print(detail)
+    if not args.check_only:
+        with open("notify_context.json", "w") as f:
+            json.dump({"count": len(result.live), "stage": "published", "detail": detail,
+                       "items": result.live}, f)
+    # Exit 0 even with problems, so the workflow still sends the email and
+    # commits pod.db. The email carries the problems.
 
 
 if __name__ == "__main__":

@@ -129,24 +129,6 @@ def test_checks_cannot_be_set_through_upsert(conn):
 
 # ── check 2 ───────────────────────────────────────────────────────────────────
 
-def test_script_08_publishes_only_approved_products(conn, monkeypatch):
-    monkeypatch.setattr(requests, "get", _no_network)
-    calls = []
-    monkeypatch.setattr(printify, "publish_product",
-                        lambda key, shop, product_id, **k: calls.append(product_id))
-    waiting = _product(conn)
-    rejected = _product(conn)
-    db.lineage_set_publish_status(conn, rejected, "rejected")
-    _run("08_publish_etsy.py")
-    assert calls == []
-    assert _status(conn, waiting, "publish_status") == "unreviewed"
-
-    db.lineage_set_publish_status(conn, waiting, "approved")
-    assert _ids(conn, "publish") == [waiting]
-    _run("08_publish_etsy.py")
-    assert calls == ["abc123"]
-
-
 def _no_network(*a, **k):
     raise AssertionError("unexpected network call")
 

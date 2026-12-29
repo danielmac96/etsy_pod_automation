@@ -25,6 +25,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from src import db as pod_db  # noqa: E402
+from src import publishing  # noqa: E402
 
 DB_PATH = os.environ.get("POD_DB_PATH", str(PROJECT_ROOT / "pod.db"))
 
@@ -95,6 +96,8 @@ def _run_chain(label: str, key: str, *scripts: str) -> None:
 def _undo_list(stage: str, set_status, label_field: str) -> None:
     """Approved items that have not been acted on yet can go back to review."""
     rows = pod_db.lineage_pending_for_stage(get_conn(), stage)
+    if stage == "publish":  # too late to undo once it has gone to Printify
+        rows = [r for r in rows if not publishing.is_sent(get_conn(), r["lineage_id"])]
     if not rows:
         return
     with st.expander(f"Approved, waiting for the next step ({len(rows)})"):
@@ -255,22 +258,39 @@ def render_products() -> None:
 
 # ── listings and results ──────────────────────────────────────────────────────
 
+JOB_LABELS = {
+    "sent": "Sent to Etsy, waiting for the listing",
+    "failed": "Not published yet, will be tried again",
+    "needs_attention": "Needs your attention",
+}
+
+
 def render_listings() -> None:
-    st.header("Published, waiting for an Etsy link")
+    st.header("On the way to Etsy")
     conn = get_conn()
-    rows = [r for r in pod_db.lineage_pending_for_stage(conn, "etsy_publish")
-            if r["publish_status"] == "published"]
-    if not rows:
-        st.success("Every published product has its Etsy link.")
-    for r in rows:
+    jobs = publishing.open_jobs(conn)
+    if not jobs:
+        st.success("Nothing is stuck. Every product sent to Etsy has its listing link.")
+    for job in jobs:
+        lid = job["lineage_id"]
         with st.container(border=True):
-            st.markdown(f"**{r['etsy_title'] or '(no title)'}**")
-            pasted = st.text_input("Etsy listing URL", key=f"etsy_{r['lineage_id']}",
-                                   placeholder="https://www.etsy.com/listing/...")
-            if st.button("Save link", key=f"save_{r['lineage_id']}") and pasted:
-                pod_db.lineage_upsert(conn, r["lineage_id"], etsy_listing_url=pasted)
-                pod_db.lineage_set_draft_status(conn, r["lineage_id"], "published")
-                st.rerun()
+            st.markdown(f"**{job['etsy_title'] or '(no title)'}**")
+            st.write(JOB_LABELS[job["state"]])
+            if job["last_error"]:
+                st.warning(job["last_error"])
+            st.markdown(f"[Open in Printify]({job['printify_draft_url']})")
+            if job["state"] == "needs_attention":
+                st.caption("Check your Etsy shop first. If the listing is there, paste its "
+                           "link. If it is not, allow another try.")
+                if st.button("Not on Etsy, try again", key=f"retry_{lid}"):
+                    publishing.reset_for_retry(conn, lid)
+                    st.rerun()
+            if job["state"] != "failed":
+                pasted = st.text_input("Etsy listing URL", key=f"etsy_{lid}",
+                                       placeholder="https://www.etsy.com/listing/...")
+                if st.button("Save link", key=f"save_{lid}") and pasted:
+                    publishing.record_live(conn, lid, pasted)
+                    st.rerun()
     _run_chain("Find links and update stats now", "run_stats", "07_track_stats.py")
 
 

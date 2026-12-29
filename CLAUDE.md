@@ -28,7 +28,7 @@ SUN  07_track_stats.py  (auto-detects Etsy URLs by title, then syncs stats)
 ```
 
 The local app: `streamlit run scripts/approve_app.py` opens `http://localhost:8501`.
-Sidebar exposes "Pull latest pod.db" and "Push approvals" buttons that wrap `git pull --rebase` / `git add pod.db && git commit && git push`. Pages: **Check 1: Ideas**, **Check 2: Final products**, **Listings** (published products waiting for an Etsy link), **Stats**. Buttons on each page run the next pipeline stage as a subprocess if you want to act between cron runs.
+Sidebar exposes "Pull latest pod.db" and "Push approvals" buttons that wrap `git pull --rebase` / `git add pod.db && git commit && git push`. Pages: **Check 1: Ideas**, **Check 2: Final products**, **Listings** (products on the way to Etsy, with retry), **Stats**. Buttons on each page run the next pipeline stage as a subprocess if you want to act between cron runs.
 
 ---
 
@@ -70,9 +70,12 @@ Creates Printify product drafts for every design with generated copy, and saves 
 - **APIs:** Printify
 
 ### `08_publish_etsy.py`
-Publishes products approved at check 2 to Etsy through the Printify publish API. Calls `db.lineage_assert_approved(conn, lineage_id, 'publish')` right before each publish.
-- **Reads:** `pod.db` rows approved at both checks (via `lineage_pending_for_stage('publish')`)
-- **Writes:** `publish_status='published'`, `notify_context.json`
+Publishes products approved at check 2 to Etsy through Printify, then waits up to 3 minutes for Printify to report each Etsy listing. The logic is in `src/publishing.py`.
+- **Order per product:** ask Printify for the product; if it is already linked or publishing, follow it and don't send it; save the approved title, description, tags and price to Printify and verify them; run the quality blockers if `src/quality` exists; re-check approval and claim the product in one transaction; send the publish request.
+- **Never twice:** the claim (`etsy_publish_jobs.state='sent'`) is written before the request. An unclear reply (timeout, 5xx) keeps the claim, so it is never re-sent automatically. Only definite refusals return to `failed`.
+- **States:** `failed` (retried next run, up to 5 attempts), `sent`, `live`, `needs_attention` (a person decides on the Listings page, or with `--retry LINEAGE_ID`).
+- **CLI:** `--check-only` confirms earlier sends without publishing; both stats workflows run it.
+- **Writes:** `etsy_publish_jobs`, `etsy_listing_url`, and `publish_status='published'` once the listing exists, `notify_context.json`
 - **APIs:** Printify
 
 ### `07_track_stats.py`
@@ -86,7 +89,7 @@ Two passes against `pod.db`:
 ### `approve_app.py` — dashboard for the two human checks
 Streamlit single-file UI. Run with `streamlit run scripts/approve_app.py`.
 - Check 1 shows the idea, its market research and the image prompt. Check 2 shows the design, Printify mockups, title, description, tags, price and cost.
-- Text and price can be edited. Edits must be saved before Approve is enabled. Edits are saved to `pod.db` only, so the publish step must send them to Printify.
+- Text and price can be edited. Edits must be saved before Approve is enabled. Edits are saved to `pod.db` only, so script 08 sends them to Printify before publishing.
 - Approvals are one item at a time on purpose: Etsy requires individual human review. Don't add bulk approval.
 - Reads and writes only through `src/db.py` helpers.
 

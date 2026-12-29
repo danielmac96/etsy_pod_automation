@@ -62,7 +62,8 @@ def test_migrations_idempotent(tmp_path: Path):
     second = db.run_migrations(conn)
     assert first == ["0001_init.sql", "0002_local_approval.sql", "0003_hot_signal.sql",
                      "0004_publish_automation.sql", "0005_run_safety.sql",
-                     "0006_two_checks.sql"]
+                     "0006_two_checks.sql",
+                     "0008_etsy_publish_jobs.sql"]
     assert second == []
     rows = list(conn.execute("SELECT filename FROM schema_migrations"))
     assert len(rows) == len(first)

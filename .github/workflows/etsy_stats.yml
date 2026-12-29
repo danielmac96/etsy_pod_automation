@@ -23,6 +23,12 @@ jobs:
           python-version: '3.11'
       - run: pip install -r requirements.txt
 
+      - name: Record Etsy links for products sent earlier
+        run: python scripts/08_publish_etsy.py --check-only
+        env:
+          PRINTIFY_API_KEY: ${{ secrets.PRINTIFY_API_KEY }}
+          PRINTIFY_SHOP_ID: ${{ secrets.PRINTIFY_SHOP_ID }}
+
       - name: Sync listing stats (mid-week)
         run: python scripts/07_track_stats.py
         env:
