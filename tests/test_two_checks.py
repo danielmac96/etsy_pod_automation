@@ -214,6 +214,16 @@ def test_check_2_rejections_feed_the_next_research_run(conn):
     assert signal["recent_rejected_prompts"][0]["rejected_at"] == "product"
 
 
+def test_state_report_counts_both_checks(conn, monkeypatch, capsys):
+    _idea(conn)
+    _product(conn)
+    monkeypatch.setattr(sys, "argv", ["test_pipeline.py", "state"])
+    _run("test_pipeline.py")
+    out = capsys.readouterr().out
+    assert "1 prompts awaiting approval" in out
+    assert "1 finished products awaiting check 2" in out
+
+
 # ── what check 2 shows ────────────────────────────────────────────────────────
 
 PRODUCT = {
