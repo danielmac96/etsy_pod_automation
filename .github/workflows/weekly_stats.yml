@@ -4,6 +4,11 @@ on:
     - cron: '0 14 * * 0'  # Sunday 9am EST
   workflow_dispatch:
 
+# Every workflow that writes pod.db takes turns, because git cannot merge it.
+concurrency:
+  group: pod-db
+  cancel-in-progress: false
+
 jobs:
   sync-stats:
     runs-on: ubuntu-latest
@@ -11,6 +16,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}  # latest commit, even after waiting in the queue
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -20,14 +27,12 @@ jobs:
         run: python scripts/07_track_stats.py
         env:
           ETSY_API_KEY: ${{ secrets.ETSY_API_KEY }}
+          ETSY_SHARED_SECRET: ${{ secrets.ETSY_SHARED_SECRET }}
           ETSY_ACCESS_TOKEN: ${{ secrets.ETSY_ACCESS_TOKEN }}
           ETSY_REFRESH_TOKEN: ${{ secrets.ETSY_REFRESH_TOKEN }}
           ETSY_SHOP_ID: ${{ secrets.ETSY_SHOP_ID }}
 
-      - name: Commit pod.db
+      - name: Save pod.db
+        if: always()  # keep what finished even when a step above failed
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add pod.db
-          git diff --cached --quiet || git commit -m "auto: weekly stats sync [skip ci]"
-          git push
+          .github/scripts/save_state.sh "auto: weekly stats sync" pod.db

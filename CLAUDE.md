@@ -191,6 +191,8 @@ streamlit run scripts/approve_app.py           # the human approval UI
 | `PRINTIFY_API_KEY` | 06, 08 | Printify API |
 | `PRINTIFY_SHOP_ID` | 06, 08 | Printify shop ID |
 | `ETSY_API_KEY` | 01, 07 | Etsy keystring (`x-api-key`) |
+| `ETSY_SHARED_SECRET` | 01, 07 | Etsy shared secret; sent with the keystring as `keystring:secret`, required by Etsy since 2026-02-09 |
+| `ETSY_REFRESH_TOKEN` | 07 | Etsy OAuth refresh token (90 days); exchanged for an access token on every run |
 | `ETSY_ACCESS_TOKEN` | 07 | Etsy OAuth2 bearer token (scope `listings_r`) |
 | `ETSY_SHOP_ID` | 07 (optional) | Numeric Etsy shop ID — required for the auto-detect step that eliminates the Thursday URL paste |
 | `POD_DB_PATH` | every script + local app | Override default `pod.db` location (optional) |
@@ -207,7 +209,11 @@ streamlit run scripts/approve_app.py           # the human approval UI
 | `weekly_stats.yml` | Sun 9am EST | 07 (auto-detect + stats sync) → commit pod.db |
 | `etsy_stats.yml` | Wed ~9:30am EST | 07 (mid-week stats sync) → commit pod.db |
 
-All support `workflow_dispatch`. Secrets live in **Settings → Secrets and variables → Actions**. `pod.db` is committed by every workflow so analytical state and approval state both survive across runs and stay in sync with your local app.
+`tests.yml` runs the test suite on every pull request and push to master. It uses no secrets.
+
+The scheduled workflows share the `pod-db` concurrency group and save through `.github/scripts/save_state.sh`, which runs even when a step fails.
+
+All scheduled workflows support `workflow_dispatch`. Secrets live in **Settings → Secrets and variables → Actions**. `pod.db` is committed by every workflow so analytical state and approval state both survive across runs and stay in sync with your local app.
 
 ---
 

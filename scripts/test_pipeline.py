@@ -195,6 +195,7 @@ def validate_step(step: str):
         blank()
         _env_check("GEMINI_API_KEY")
         _env_check("ETSY_API_KEY", required=False)
+        _env_check("ETSY_SHARED_SECRET", required=False)
         return
 
     if step == "02":
@@ -235,6 +236,7 @@ def validate_step(step: str):
         else: warn("0 published rows yet — auto-detect step needs ETSY_SHOP_ID and at least one drafted listing live on Etsy")
         blank()
         _env_check("ETSY_API_KEY")
+        _env_check("ETSY_SHARED_SECRET", required=False)
         _env_check("ETSY_REFRESH_TOKEN", required=False)
         _env_check("ETSY_ACCESS_TOKEN", required=False)
         _env_check("ETSY_SHOP_ID", required=False)
@@ -260,7 +262,7 @@ def dry_run_01():
     import random
     from google import genai as _genai
     from src.gemini_client import generate_json
-    from src.etsy_client import EtsyClient
+    from src.etsy_factory import get_etsy_client
 
     api_key = os.environ.get("GEMINI_API_KEY", "")
     if not api_key:
@@ -295,7 +297,7 @@ Return ONLY a JSON array of 5 theme name strings."""
 
     info("Fetching top Etsy listings for 'gym shirt funny'...")
     try:
-        etsy = EtsyClient(api_key=etsy_key, cache_dir=Path("runs/dry_run_cache"))
+        etsy = get_etsy_client(cache_dir=Path("runs/dry_run_cache"))
         result = etsy.search_listings("gym shirt funny", limit=5)
         blank()
         ok(f"{len(result.listings)} listings returned")

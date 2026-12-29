@@ -8,8 +8,10 @@ it becomes available and update this file if any field name or shape differs.
 
 ## Auth
 
-All read endpoints listed here accept `x-api-key: <ETSY_API_KEY>` only.
-No OAuth bearer is required for searching public listings.
+All read endpoints listed here need `x-api-key: <keystring>:<shared_secret>`,
+built by `src/etsy_auth.api_key_header()` from `ETSY_API_KEY` and
+`ETSY_SHARED_SECRET`. Etsy rejects requests without the secret since
+2026-02-09. No OAuth bearer is required for searching public listings.
 
 ## Rate limits
 
