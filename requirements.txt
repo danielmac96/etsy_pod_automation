@@ -7,3 +7,4 @@ python-dotenv==1.0.1
 fal-client
 streamlit>=1.32
 pytest>=8.0.0
+pillow>=10.0.0

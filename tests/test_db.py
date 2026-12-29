@@ -60,9 +60,7 @@ def test_migrations_idempotent(tmp_path: Path):
     conn = db.connect(tmp_path / "x.db")
     first = db.run_migrations(conn)
     second = db.run_migrations(conn)
-    assert first == ["0001_init.sql", "0002_local_approval.sql", "0003_hot_signal.sql",
-                     "0004_publish_automation.sql", "0005_run_safety.sql",
-                     "0006_two_checks.sql"]
+    assert first == sorted(f.name for f in db.MIGRATIONS_DIR.glob("[0-9]*.sql"))
     assert second == []
     rows = list(conn.execute("SELECT filename FROM schema_migrations"))
     assert len(rows) == len(first)

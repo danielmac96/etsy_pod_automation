@@ -546,6 +546,44 @@ def lineage_research_context(conn, lineage_id: str) -> Optional[sqlite3.Row]:
     ).fetchone()
 
 
+# ── product checks (src/quality) ──────────────────────────────────────────────
+
+def lineage_get(conn, lineage_id: str) -> Optional[sqlite3.Row]:
+    return conn.execute(
+        "SELECT l.*, b.headline_text AS brief_headline FROM lineage l "
+        "LEFT JOIN design_briefs b ON b.brief_id = l.brief_id WHERE l.lineage_id = ?",
+        (lineage_id,),
+    ).fetchone()
+
+
+def replace_product_checks(conn, lineage_id: str, content_hash: str,
+                           checks: list[tuple[str, str, str]]) -> None:
+    """Swap a product's stored results for new (code, severity, message) rows."""
+    now = _now()
+    with conn:
+        conn.execute("DELETE FROM product_checks WHERE lineage_id = ?", (lineage_id,))
+        conn.executemany(
+            "INSERT INTO product_checks(lineage_id, code, severity, message, content_hash, "
+            "checked_at) VALUES (?, ?, ?, ?, ?, ?)",
+            [(lineage_id, *c, content_hash, now) for c in checks],
+        )
+
+
+def product_checks(conn, lineage_id: str) -> list[sqlite3.Row]:
+    return list(conn.execute(
+        "SELECT * FROM product_checks WHERE lineage_id = ? ORDER BY code", (lineage_id,)
+    ))
+
+
+def lineage_unpublished_products(conn) -> list[str]:
+    """Products with a design and finished copy that are not live yet."""
+    return [r["lineage_id"] for r in conn.execute(
+        f"SELECT lineage_id FROM lineage WHERE {_IDEA_APPROVED} "
+        "AND image_url IS NOT NULL AND etsy_title IS NOT NULL AND etsy_listing_url IS NULL "
+        "AND publish_status IN ('unreviewed', 'approved') ORDER BY created_at"
+    )]
+
+
 # ── listing_stats ─────────────────────────────────────────────────────────────
 
 def record_stats(conn, lineage_id: str, views: int, favorites: int) -> int:

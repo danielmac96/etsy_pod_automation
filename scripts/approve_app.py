@@ -24,7 +24,8 @@ import streamlit as st
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from src import db as pod_db  # noqa: E402
+from src import db as pod_db, quality  # noqa: E402
+from src.quality.panel import render_checks  # noqa: E402
 
 DB_PATH = os.environ.get("POD_DB_PATH", str(PROJECT_ROOT / "pod.db"))
 
@@ -160,7 +161,8 @@ def render_ideas() -> None:
     _undo_list("image_gen", pod_db.lineage_set_prompt_status, "prompt_text")
     if _count("image_gen"):
         _run_chain("Create the approved products now", "run_create",
-                   "03_generate_images.py", "04_generate_copy.py", "06_printify_upload.py")
+                   "03_generate_images.py", "04_generate_copy.py", "06_printify_upload.py",
+                   "09_quality_checks.py")
 
 
 # ── check 2: final products ───────────────────────────────────────────────────
@@ -215,11 +217,11 @@ def _product_card(r) -> None:
             if new_tags != tags:
                 changes["etsy_tags_json"] = json.dumps(new_tags)
 
-            # Automatic policy and quality checks plug in here: add their
-            # blocking messages to `problems` and draw their details below it.
             problems = pod_db.product_review_problems(r)
             for problem in problems:
                 st.warning(problem)
+            render_checks(st, conn, lid)
+            problems += quality.publish_blockers(conn, lid)
 
             cols = st.columns(3)
             if cols[0].button("Approve", key=f"approve_product_{lid}", type="primary",

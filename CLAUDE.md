@@ -83,6 +83,14 @@ Two passes against `pod.db`:
 - **Writes:** UPDATE on `lineage`, INSERT into `listing_stats`
 - **APIs:** Etsy v3
 
+### `09_quality_checks.py` — policy and quality checks
+Runs after 06 and before the final human check, on every unpublished product whose checks are missing, out of date, or could not run (`--recheck` for all). Logic is in `src/quality/`: `checks.py` (pure rules), `terms.py` (blocked and ambiguous brand names), `service.py` (runs and stores), `panel.py` (Streamlit view).
+- **Checks:** AI and production partner disclosure, title and tag limits, brand names and slogans, image text against the slogan, resolution and transparency. They read `pod.db`, which is what gets published.
+- **Severities:** `warn` never blocks. `fail` and `error` (a check could not run) block.
+- **Gate:** call `src.quality.publish_blockers(conn, lineage_id)` right before publishing. A non-empty list means do not publish. A product that changed since its check is blocked.
+- **Reads:** `pod.db`, `GEMINI_API_KEY`, `ETSY_PRODUCTION_PARTNER_CONFIRMED`, `POD_PRINT_WIDTH_IN`, `POD_PRINT_SCALE`, `POD_VARIANT_COLORS`
+- **Writes:** `product_checks`
+
 ### `approve_app.py` — dashboard for the two human checks
 Streamlit single-file UI. Run with `streamlit run scripts/approve_app.py`.
 - Check 1 shows the idea, its market research and the image prompt. Check 2 shows the design, Printify mockups, title, description, tags, price and cost.
@@ -193,6 +201,8 @@ streamlit run scripts/approve_app.py           # the human approval UI
 | `ETSY_API_KEY` | 01, 07 | Etsy keystring (`x-api-key`) |
 | `ETSY_ACCESS_TOKEN` | 07 | Etsy OAuth2 bearer token (scope `listings_r`) |
 | `ETSY_SHOP_ID` | 07 (optional) | Numeric Etsy shop ID — required for the auto-detect step that eliminates the Thursday URL paste |
+| `ETSY_PRODUCTION_PARTNER_CONFIRMED` | 09 + local app | Set to `1` once a production partner named "Printify" exists in the Etsy shop. Products are blocked until then |
+| `POD_PRINT_WIDTH_IN` | 09 + local app (optional) | Print area width in inches, for DPI (default 12) |
 | `POD_DB_PATH` | every script + local app | Override default `pod.db` location (optional) |
 
 ---
@@ -213,7 +223,7 @@ All support `workflow_dispatch`. Secrets live in **Settings → Secrets and vari
 
 ## `pod.db` schema (migrations/)
 
-Eight tables, one analytical brain. `schema_migrations` is bootstrapped in code; `.sql` files in `migrations/` apply in lexical order on every `db.run_migrations(conn)`.
+Nine tables, one analytical brain. `schema_migrations` is bootstrapped in code; `.sql` files in `migrations/` apply in lexical order on every `db.run_migrations(conn)`.
 
 - `research_runs` — one row per `01_research.py` invocation (config_json, brand_voice, started_at/finished_at)
 - `themes` — Gemini-generated themes per run (`seeded_from`, `parent_brief_id`, dedup notes)
@@ -223,6 +233,7 @@ Eight tables, one analytical brain. `schema_migrations` is bootstrapped in code;
 - `design_briefs` — final ranked briefs; mirrors `design_briefs.json` row-for-row
 - `lineage` — one row per design candidate; carries `lineage_id` (synthetic UUID, primary key), `brief_id`, `prompt_text / image_url / printify_draft_url / etsy_listing_url`, the four status columns, the Etsy copy fields, and the price, cost and mockups shown at check 2. **System of record for human approval state.**
 - `listing_stats` — append-only stats snapshots; `views_delta` / `favorites_delta` computed against the previous snapshot for the same `lineage_id`
+- `product_checks` — latest policy and quality results per product, with a hash of the content that was checked
 
 Migration `0002_local_approval.sql` renamed the historical `notion_page_id` column to `lineage_id`, added the three status columns + Etsy copy fields, added indexes, and backfilled historical rows so the feedback signal keeps working. `0004_publish_automation.sql` added `publish_status`. `0006_two_checks.sql` added `price_cents`, `cost_cents` and `mockup_urls_json`.
 

@@ -35,6 +35,12 @@ jobs:
           PRINTIFY_API_KEY: ${{ secrets.PRINTIFY_API_KEY }}
           PRINTIFY_SHOP_ID: ${{ secrets.PRINTIFY_SHOP_ID }}
 
+      - name: Run policy and quality checks
+        run: python scripts/09_quality_checks.py
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ETSY_PRODUCTION_PARTNER_CONFIRMED: ${{ vars.ETSY_PRODUCTION_PARTNER_CONFIRMED || '0' }}
+
       - name: Send notification
         run: python scripts/05_notify.py
         env:

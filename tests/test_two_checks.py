@@ -310,14 +310,28 @@ def test_dashboard_check_1_edit_must_be_saved_first(conn, dashboard):
     assert not app.button(key=f"approve_idea_{lid}").disabled
 
 
-def test_dashboard_check_2_edit_then_approve(conn, dashboard):
+def test_dashboard_check_2_edit_then_approve(conn, dashboard, monkeypatch):
+    from src.quality.checks import Finding, with_disclosures
+    monkeypatch.setenv("ETSY_PRODUCTION_PARTNER_CONFIRMED", "1")
+    monkeypatch.setattr("src.quality.service._image_findings",
+                        lambda *_: ([Finding("image_file", "pass", "ok")], ""))
     lid = _product(conn)
     app = dashboard("products")
+    approve = f"approve_product_{lid}"
+    assert app.button(key=approve).disabled  # never checked
+
+    app.button(key=f"checks_{lid}").click().run()
+    assert app.button(key=approve).disabled  # no disclosures
+    app.button(key=f"disclose_{lid}").click().run()
+    assert _status(conn, lid, "etsy_description") == with_disclosures("A soft tee.")
+    app.button(key=f"checks_{lid}").click().run()
+    assert not app.button(key=approve).disabled
+
     app.number_input[0].set_value(27.99).run()
-    assert app.button(key=f"approve_product_{lid}").disabled
+    assert app.button(key=approve).disabled
     app.button(key=f"save_product_{lid}").click().run()
     assert _status(conn, lid, "price_cents") == 2799
-    app.button(key=f"approve_product_{lid}").click().run()
+    app.button(key=approve).click().run()
     assert not app.exception
     assert _ids(conn, "publish") == [lid]
 
