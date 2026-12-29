@@ -1,6 +1,6 @@
 # CLAUDE.md — Etsy POD Automation
 
-Self-iterating weekly pipeline for an Etsy print-on-demand shop selling gym + corporate-culture graphic tees. Scheduled jobs run Mon→Sun via GitHub Actions; the human-in-the-loop work happens in a **local Streamlit browser app** (`scripts/approve_app.py`). Two manual approval gates: prompts on Monday, images on Wednesday. Last week's published-listing performance feeds back into Monday's theme generation, so each cycle biases toward what worked.
+Self-iterating weekly pipeline for an Etsy print-on-demand shop selling gym + corporate-culture graphic tees. Scheduled jobs run Mon→Sun via GitHub Actions; the human-in-the-loop work happens in a **local Streamlit browser app** (`scripts/approve_app.py`). Two human checks, both per item in the dashboard: **ideas** before any paid image generation, and **final products** before anything is published to Etsy. No setting skips either check. Last week's published-listing performance feeds back into Monday's theme generation, so each cycle biases toward what worked.
 
 ---
 
@@ -8,7 +8,7 @@ Self-iterating weekly pipeline for an Etsy print-on-demand shop selling gym + co
 
 One store, one role:
 
-- **`pod.db`** (SQLite) — system of record for both the analytical brain *and* human approval state. Eight tables capture the unbroken chain `research_runs → themes → etsy_probes → etsy_listings → concepts → design_briefs → lineage → listing_stats`. The `lineage` table carries `prompt_status / image_status / draft_status` columns that drive every pipeline stage, plus the Etsy copy fields (`etsy_title`, `etsy_description`, `etsy_tags_json`).
+- **`pod.db`** (SQLite) — system of record for both the analytical brain *and* human approval state. Eight tables capture the unbroken chain `research_runs → themes → etsy_probes → etsy_listings → concepts → design_briefs → lineage → listing_stats`. The `lineage` table carries `prompt_status / image_status / draft_status / publish_status` columns that drive every pipeline stage, plus the Etsy copy fields (`etsy_title`, `etsy_description`, `etsy_tags_json`).
 
 The Streamlit app at `scripts/approve_app.py` is the **only** human-facing UI. It reads and writes `pod.db` directly. There is no Notion integration anywhere in the codebase.
 
@@ -20,16 +20,15 @@ GitHub Actions still drives the unattended steps on a cron schedule. `pod.db` is
 
 ```
 MON  01_research.py → 02_generate_prompts.py → 05_notify.py
-     [You: open the local app, approve/reject prompts]
-WED  03_generate_images.py → 05_notify.py
-     [You: open the local app, approve/reject images]
-THU  04_generate_copy.py → 06_printify_upload.py → 05_notify.py
-     [You: publish drafts in Printify — that's it; URLs auto-detect on Sunday]
+     [CHECK 1: approve or reject each idea in the dashboard]
+WED  03_generate_images.py → 04_generate_copy.py → 06_printify_upload.py → 05_notify.py
+     [CHECK 2: approve or reject each finished product in the dashboard]
+FRI  08_publish_etsy.py → 05_notify.py  (approved products only)
 SUN  07_track_stats.py  (auto-detects Etsy URLs by title, then syncs stats)
 ```
 
 The local app: `streamlit run scripts/approve_app.py` opens `http://localhost:8501`.
-Sidebar exposes "Pull latest pod.db" and "Push approvals" buttons that wrap `git pull --rebase` / `git add pod.db && git commit && git push`. Tabs: **Prompts** (Mon), **Images** (Wed gallery view), **Drafts** (Thu, with manual paste fallback), **Stats** (feedback signal dashboard). Each tab also has a "Run script now" button that invokes the next pipeline stage as a subprocess if you want to act between cron runs.
+Sidebar exposes "Pull latest pod.db" and "Push approvals" buttons that wrap `git pull --rebase` / `git add pod.db && git commit && git push`. Pages: **Check 1: Ideas**, **Check 2: Final products**, **Listings** (published products waiting for an Etsy link), **Stats**. Buttons on each page run the next pipeline stage as a subprocess if you want to act between cron runs.
 
 ---
 
@@ -54,20 +53,26 @@ Generates images for every prompt the user approved.
 - **APIs:** FAL.ai (Ideogram v3), ImgBB
 
 ### `04_generate_copy.py`
-Generates Etsy product copy (title ≤140 chars, 3-4 sentence description, 13 tags ≤20 chars each) for every approved image. Uses the shared `gemini_client.generate_json` (JSON mode + model fallback chain).
-- **Reads:** `pod.db` rows where `image_status='approved' AND etsy_title IS NULL` (via `lineage_pending_for_stage('copy_gen')`)
+Generates Etsy product copy (title ≤140 chars, 3-4 sentence description, 13 tags ≤20 chars each) for every generated image that was not rejected. Uses the shared `gemini_client.generate_json` (JSON mode + model fallback chain).
+- **Reads:** `pod.db` rows with an image and no copy (via `lineage_pending_for_stage('copy_gen')`)
 - **Writes:** UPDATEs `lineage.etsy_title / etsy_description / etsy_tags_json`, `notify_context.json`
 - **APIs:** Gemini AI
 
 ### `05_notify.py`
-Sends a stage-appropriate **multipart HTML email** after each pipeline phase. Wednesday's email embeds inline image previews from ImgBB. All emails deep-link to the local app at `LOCAL_APP_URL` (default `http://localhost:8501`) with the relevant tab pre-selected via query param.
+Sends a **multipart HTML email** after each pipeline phase. Emails for the two checks deep-link to the matching dashboard page (`?tab=ideas`, `?tab=products`) at `LOCAL_APP_URL` (default `http://localhost:8501`).
 - **Reads:** `notify_context.json` (`stage`, `count`, `detail`, `items`)
-- **Stage values:** `"prompts"` / `"images"` / `"drafts"`
+- **Stage values:** `"prompts"` (check 1) / `"drafts"` (check 2); any other stage gets a short update
 
 ### `06_printify_upload.py`
-Creates Printify product drafts for every design with generated copy.
-- **Reads:** `pod.db` rows where `etsy_title IS NOT NULL AND printify_draft_url IS NULL AND image_status='approved'` (via `lineage_pending_for_stage('draft_create')`)
-- **Writes:** Printify draft products, UPDATEs `lineage.printify_draft_url` + `draft_status='drafted'`, `notify_context.json`
+Creates Printify product drafts for every design with generated copy, and saves what check 2 shows: mockups, price and production cost. It also fills in drafts that are missing them (`mockup_sync`). It never publishes.
+- **Reads:** `pod.db` rows with copy and no draft (via `lineage_pending_for_stage('draft_create')`)
+- **Writes:** Printify draft products, UPDATEs `lineage.printify_draft_url / mockup_urls_json / price_cents / cost_cents / etsy_tags_json` + `draft_status='drafted'`, `notify_context.json`
+- **APIs:** Printify
+
+### `08_publish_etsy.py`
+Publishes products approved at check 2 to Etsy through the Printify publish API. Calls `db.lineage_assert_approved(conn, lineage_id, 'publish')` right before each publish.
+- **Reads:** `pod.db` rows approved at both checks (via `lineage_pending_for_stage('publish')`)
+- **Writes:** `publish_status='published'`, `notify_context.json`
 - **APIs:** Printify
 
 ### `07_track_stats.py`
@@ -78,17 +83,18 @@ Two passes against `pod.db`:
 - **Writes:** UPDATE on `lineage`, INSERT into `listing_stats`
 - **APIs:** Etsy v3
 
-### `approve_app.py` — local browser approval app
+### `approve_app.py` — dashboard for the two human checks
 Streamlit single-file UI. Run with `streamlit run scripts/approve_app.py`.
-- Reads pending work via `db.lineage_pending_for_stage(stage)` for each tab.
-- Writes via `db.lineage_set_prompt_status / set_image_status / set_draft_status` and `db.lineage_upsert`.
-- Sidebar exposes git pull/push buttons. Each tab has a "Run script now" button that invokes the next pipeline stage as a subprocess so you can fast-forward between cron runs.
+- Check 1 shows the idea, its market research and the image prompt. Check 2 shows the design, Printify mockups, title, description, tags, price and cost.
+- Text and price can be edited. Edits must be saved before Approve is enabled. Edits are saved to `pod.db` only, so the publish step must send them to Printify.
+- Approvals are one item at a time on purpose: Etsy requires individual human review. Don't add bulk approval.
+- Reads and writes only through `src/db.py` helpers.
 
 ### Shared modules
 - `gemini_client.py` — `generate_json(client, prompt, *, schema=..., model=..., temperature=...)` with model fallback chain. Use everywhere; do not import `google.generativeai` directly.
 - `etsy_client.py` — token-bucket rate limiter (5 rps default), persistent daily quota in `<cache_dir>/quota.json`, sha256 cache keys, 24h TTL, 4-attempt backoff honoring `Retry-After`, MAX_OFFSET=12000, dual `sort_on` exposed to callers.
 - `schemas.py` — Pydantic v2 models: `EtsyListing`, `Evidence`, `DesignBrief` (carries `brief_id / concept_id / theme_id / run_id` UUIDs), `DesignBriefContent`, `ResearchRun`.
-- `src/db.py` — typed `connect`, `run_migrations`, dataclass insert helpers (`Theme`, `EtsyProbe`, `EtsyListingRow`, `Concept`, `DesignBriefRow`), **lineage helpers** (`lineage_create`, `lineage_upsert`, `lineage_set_prompt_status / set_image_status / set_draft_status`, `lineage_pending_for_stage`), `record_stats`, `load_feedback_signal`.
+- `src/db.py` — typed `connect`, `run_migrations`, dataclass insert helpers (`Theme`, `EtsyProbe`, `EtsyListingRow`, `Concept`, `DesignBriefRow`), **lineage helpers** (`lineage_create`, `lineage_upsert`, `lineage_set_prompt_status / set_image_status / set_draft_status / set_publish_status`, `lineage_pending_for_stage`, `lineage_assert_approved`, `product_review_problems`), `record_stats`, `load_feedback_signal`.
 - `src/research/{feedback,themes,probes,mining,concepts,synthesis}.py` — pure stage modules, each takes a `gen_fn` callable so they're trivially mockable.
 
 ### `test_pipeline.py`
@@ -98,15 +104,21 @@ Inspection + validation + dry-run tool. Pure pod.db reads (with one exception: `
 
 ## Approval state
 
-The `lineage` table carries three orthogonal status columns:
+The `lineage` table carries four status columns. The first and last are the human checks:
 
 | Column | Values | Set by |
 |---|---|---|
-| `prompt_status` | `unreviewed` / `approved` / `rejected` | local app (Mon) |
-| `image_status`  | `unreviewed` / `approved` / `rejected` | 03 sets `unreviewed`; local app (Wed) |
-| `draft_status`  | `pending` / `drafted` / `published`    | 06 sets `drafted`; 07 auto-detect sets `published` |
+| `prompt_status` (**check 1**) | `unreviewed` / `approved` / `rejected` | dashboard |
+| `image_status`  | `unreviewed` / `approved` / `rejected` | automatic. `rejected` stops the item; anything else continues to check 2 |
+| `draft_status`  | `pending` / `drafted` / `published`    | 06 sets `drafted`; 07 sets `published` |
+| `publish_status` (**check 2**) | `unreviewed` / `approved` / `rejected` / `published` | dashboard; 08 sets `published` |
 
-A row "moves through the pipeline" by combinations of these three plus the presence of `image_url`, `etsy_title`, `printify_draft_url`, `etsy_listing_url`. `db.lineage_pending_for_stage(stage)` is the single helper that returns "what's ready for stage X" — every script and the local app go through it.
+Rules enforced in `src/db.py`:
+- `lineage_pending_for_stage(stage)` is the single helper that returns "what's ready for stage X". `image_gen` needs check 1; `publish` needs both checks.
+- `lineage_set_publish_status` refuses `approved` for an incomplete product and `published` without an approval.
+- Changing an approved idea or product through `lineage_upsert` sends it back to its check, so what is published is what was approved.
+- `lineage_upsert` refuses the two check columns.
+
 
 ---
 
@@ -140,12 +152,12 @@ python scripts/test_pipeline.py validate 07   # pod.db rows ready + env vars
 ```bash
 python scripts/test_pipeline.py dry-run 01    # one cold-start theme + concept round-trip
 python scripts/test_pipeline.py dry-run 02    # one prompt per category
-python scripts/test_pipeline.py dry-run 04    # title/description/tags for first image-approved row
+python scripts/test_pipeline.py dry-run 04    # title/description/tags for first design waiting for copy
 ```
 
 ### Run the unit + integration suite
 ```bash
-pytest tests/                                  # 39 tests including phase-D smoke + warm-start loop
+pytest tests/                                  # test_two_checks.py covers both human checks
 ```
 
 ### Run a step manually
@@ -176,8 +188,8 @@ streamlit run scripts/approve_app.py           # the human approval UI
 | `GMAIL_USER` | 05 | Gmail send address |
 | `GMAIL_APP_PASSWORD` | 05 | Gmail app password |
 | `LOCAL_APP_URL` | 05 (optional) | Override the deep-link in emails (default `http://localhost:8501`) |
-| `PRINTIFY_API_KEY` | 06 | Printify API |
-| `PRINTIFY_SHOP_ID` | 06 | Printify shop ID |
+| `PRINTIFY_API_KEY` | 06, 08 | Printify API |
+| `PRINTIFY_SHOP_ID` | 06, 08 | Printify shop ID |
 | `ETSY_API_KEY` | 01, 07 | Etsy keystring (`x-api-key`) |
 | `ETSY_ACCESS_TOKEN` | 07 | Etsy OAuth2 bearer token (scope `listings_r`) |
 | `ETSY_SHOP_ID` | 07 (optional) | Numeric Etsy shop ID — required for the auto-detect step that eliminates the Thursday URL paste |
@@ -190,8 +202,8 @@ streamlit run scripts/approve_app.py           # the human approval UI
 | File | Schedule | Steps |
 |---|---|---|
 | `weekly.yml` | Mon 9am EST | 01 → 02 → 05 → commit pod.db |
-| `weekly_images.yml` | Wed 9am EST | 03 → 05 → commit pod.db |
-| `weekly_copy_and_draft.yml` | Thu 9am EST | 04 → 06 → 05 → commit pod.db |
+| `weekly_images.yml` | Wed 9am EST | 03 → 04 → 06 → 05 → commit pod.db |
+| `weekly_publish.yml` | Fri 9am EST | 08 (approved products only) → 05 → commit pod.db |
 | `weekly_stats.yml` | Sun 9am EST | 07 (auto-detect + stats sync) → commit pod.db |
 | `etsy_stats.yml` | Wed ~9:30am EST | 07 (mid-week stats sync) → commit pod.db |
 
@@ -209,10 +221,10 @@ Eight tables, one analytical brain. `schema_migrations` is bootstrapped in code;
 - `etsy_listings` — all listings ever seen, keyed by `(listing_id, probe_id)`
 - `concepts` — Gemini-extracted per-theme concepts; `selected=1` once promoted to a brief
 - `design_briefs` — final ranked briefs; mirrors `design_briefs.json` row-for-row
-- `lineage` — one row per design candidate; carries `lineage_id` (synthetic UUID, primary key), `brief_id`, `prompt_text / image_url / printify_draft_url / etsy_listing_url`, the three status columns, and the Etsy copy fields. **System of record for human approval state.**
+- `lineage` — one row per design candidate; carries `lineage_id` (synthetic UUID, primary key), `brief_id`, `prompt_text / image_url / printify_draft_url / etsy_listing_url`, the four status columns, the Etsy copy fields, and the price, cost and mockups shown at check 2. **System of record for human approval state.**
 - `listing_stats` — append-only stats snapshots; `views_delta` / `favorites_delta` computed against the previous snapshot for the same `lineage_id`
 
-Migration `0002_local_approval.sql` renamed the historical `notion_page_id` column to `lineage_id`, added the three status columns + Etsy copy fields, added indexes, and backfilled historical rows so the feedback signal keeps working.
+Migration `0002_local_approval.sql` renamed the historical `notion_page_id` column to `lineage_id`, added the three status columns + Etsy copy fields, added indexes, and backfilled historical rows so the feedback signal keeps working. `0004_publish_automation.sql` added `publish_status`. `0006_two_checks.sql` added `price_cents`, `cost_cents` and `mockup_urls_json`.
 
 ---
 

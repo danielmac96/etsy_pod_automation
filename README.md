@@ -2,7 +2,12 @@
 
 Self-iterating weekly pipeline for an Etsy print-on-demand graphic-tee shop. Generates design themes, validates them against live Etsy data, drafts product copy, uploads to Printify, and feeds last week's `favorites_delta` back into next Monday's theme generation.
 
-**One manual gate:** approve prompts in the local app on Monday — the cost gate before paid image generation. Everything after that runs automatically.
+**Two human checks, both in the dashboard:**
+
+1. **Ideas:** approve or reject each product idea before any paid image generation.
+2. **Final products:** approve or reject each finished product (design, mockups, title, description, tags, price) before it is published to Etsy.
+
+Everything between and after the checks is a scheduled script. No setting skips a check, and approvals are one item at a time.
 
 ## What's in the loop
 
@@ -17,7 +22,7 @@ research_runs → themes → etsy_probes → etsy_listings → concepts → desi
 ```
 
 - **`pod.db` (SQLite)** — sole system of record: analytical brain + human approval state. Eight tables capture the unbroken chain from theme → published listing → weekly stats deltas. Committed to git by every workflow so state survives across runs.
-- **Local Streamlit app** (`scripts/approve_app.py`) — the only human UI (Prompts + Stats tabs)
+- **Local Streamlit app** (`scripts/approve_app.py`) — the only human UI (both checks, listings and stats)
 - **Gemini 2.5 Flash** — themes, probes, concepts, synthesis, copy
 - **Etsy v3 (REST or MCP) + Printify v1** — market data + draft creation
 - **FAL.ai (Ideogram v3) + ImgBB** — image generation + hosting
@@ -35,17 +40,18 @@ cp .env.example .env           # then fill in keys (see CLAUDE.md env-var table)
 # 3. First run (cold-start)
 python scripts/01_research.py --cold-start
 python scripts/02_generate_prompts.py
-# approve prompts in the local app …
+# CHECK 1: approve ideas in the dashboard
 streamlit run scripts/approve_app.py
-# then images → copy → drafts run automatically:
 python scripts/03_generate_images.py
 python scripts/04_generate_copy.py
 python scripts/06_printify_upload.py
-# publish drafts in Printify; URLs auto-detect on Sunday:
+# CHECK 2: approve finished products in the dashboard, then:
+python scripts/08_publish_etsy.py
+# find the Etsy links and sync stats:
 python scripts/07_track_stats.py
 
 # 4. Inspect anytime
-python scripts/health_check.py
+python scripts/test_pipeline.py
 ```
 
 After the first weekly cycle, `01_research.py` (no `--cold-start`) loads `listing_stats`, computes the feedback signal, and biases ~40% of next week's themes toward winners.
@@ -55,7 +61,8 @@ After the first weekly cycle, `01_research.py` (no `--cold-start`) loads `listin
 | Schedule | Workflow | Action |
 |----------|----------|--------|
 | Mon 9am EST | `weekly.yml` | `01 → 02 → 05` (research + prompts + email) |
-| Wed 9am EST | `weekly_images.yml` | `03 → 04 → 06 → 05` (images + copy + drafts, fully automatic) |
+| Wed 9am EST | `weekly_images.yml` | `03 → 04 → 06 → 05` (images + copy + Printify products, from approved ideas) |
+| Fri 9am EST | `weekly_publish.yml` | `08 → 05` (publish approved products) |
 | Wed ~9:30am | `etsy_stats.yml` | `07` mid-week stats sync |
 | Sun 9am EST | `weekly_stats.yml` | `07` auto-detect Etsy URLs + stats sync |
 

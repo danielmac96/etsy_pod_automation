@@ -13,7 +13,7 @@ Usage:
   python scripts/test_pipeline.py validate <N>     # check inputs for step N (01,02,03,04,06,07,08)
   python scripts/test_pipeline.py dry-run 01       # preview keyword generation
   python scripts/test_pipeline.py dry-run 02       # preview 1 prompt per category
-  python scripts/test_pipeline.py dry-run 04       # preview copy for first image_status='approved' lineage row
+  python scripts/test_pipeline.py dry-run 04       # preview copy for first design waiting for copy
 """
 
 import json
@@ -144,11 +144,10 @@ def pipeline_state():
         "Prompts unreviewed":  conn.execute("SELECT COUNT(*) c FROM lineage WHERE prompt_status='unreviewed'").fetchone()["c"],
         "Prompts approved":    conn.execute("SELECT COUNT(*) c FROM lineage WHERE prompt_status='approved' AND image_url IS NULL").fetchone()["c"],
         "Prompts rejected":    conn.execute("SELECT COUNT(*) c FROM lineage WHERE prompt_status='rejected'").fetchone()["c"],
-        "Images unreviewed":   conn.execute("SELECT COUNT(*) c FROM lineage WHERE image_status='unreviewed' AND image_url IS NOT NULL").fetchone()["c"],
-        "Images approved":     conn.execute("SELECT COUNT(*) c FROM lineage WHERE image_status='approved' AND etsy_title IS NULL").fetchone()["c"],
+        "Images awaiting copy": len(_db.lineage_pending_for_stage(conn, "copy_gen")),
         "Images rejected":     conn.execute("SELECT COUNT(*) c FROM lineage WHERE image_status='rejected'").fetchone()["c"],
         "Copy generated":      conn.execute("SELECT COUNT(*) c FROM lineage WHERE etsy_title IS NOT NULL AND printify_draft_url IS NULL").fetchone()["c"],
-        "Awaiting publish OK":  conn.execute("SELECT COUNT(*) c FROM lineage WHERE draft_status='drafted' AND publish_status='unreviewed'").fetchone()["c"],
+        "Awaiting check 2":     len(_db.lineage_pending_for_stage(conn, "publish_review")),
         "Publish approved":     conn.execute("SELECT COUNT(*) c FROM lineage WHERE publish_status='approved' AND draft_status='drafted'").fetchone()["c"],
         "Drafted (no Etsy URL)": conn.execute("SELECT COUNT(*) c FROM lineage WHERE draft_status='drafted' AND etsy_listing_url IS NULL").fetchone()["c"],
         "Published":           conn.execute("SELECT COUNT(*) c FROM lineage WHERE draft_status='published'").fetchone()["c"],
@@ -169,7 +168,7 @@ def pipeline_state():
     if counts["Images unreviewed"]:
         warn(f"{counts['Images unreviewed']} images awaiting approval — open the local app")
     if counts["Awaiting publish OK"]:
-        warn(f"{counts['Awaiting publish OK']} drafts awaiting publish approval — open the local app's Publish tab")
+        warn(f"{counts['Awaiting publish OK']} drafts awaiting publish approval — open dashboard check 2")
     if counts["Publish approved"]:
         warn(f"{counts['Publish approved']} drafts approved — run 08_publish_etsy.py (or wait for Friday's workflow)")
 
@@ -215,13 +214,13 @@ def validate_step(step: str):
     if step == "03":
         n = len(_db.lineage_pending_for_stage(conn, "image_gen"))
         if n: ok(f"{n} lineage rows ready for image generation")
-        else: fail("0 rows with prompt_status='approved' and no image — approve prompts in the local app")
+        else: fail("0 rows with prompt_status='approved' and no image — approve ideas in the dashboard")
         blank()
         _env_check("FAL_KEY"); _env_check("IMGBB_API_KEY")
     elif step == "04":
         n = len(_db.lineage_pending_for_stage(conn, "copy_gen"))
         if n: ok(f"{n} lineage rows ready for copy generation")
-        else: fail("0 rows with image_status='approved' and no copy — approve images in the local app")
+        else: fail("0 generated images waiting for copy — run 03 first")
         blank()
         _env_check("GEMINI_API_KEY")
     elif step == "06":
@@ -243,7 +242,7 @@ def validate_step(step: str):
         n = len(_db.lineage_pending_for_stage(conn, "publish"))
         m = len(_db.lineage_pending_for_stage(conn, "publish_review"))
         if n: ok(f"{n} approved draft(s) ready to publish to Etsy")
-        else: warn(f"0 publish-approved rows ({m} awaiting approval in the local app's Publish tab)")
+        else: warn(f"0 publish-approved rows ({m} awaiting approval in dashboard check 2)")
         blank()
         _env_check("PRINTIFY_API_KEY"); _env_check("PRINTIFY_SHOP_ID")
     else:
@@ -365,13 +364,13 @@ def dry_run_04():
     conn, _db, _ = _open_db()
     pending = _db.lineage_pending_for_stage(conn, "copy_gen")
     if not pending:
-        # Fall back to any image-approved row (even if copy already done)
+        # Fall back to any row with an image (even if copy already done)
         pending = list(conn.execute(
-            "SELECT * FROM lineage WHERE image_status='approved' "
+            "SELECT * FROM lineage WHERE image_url IS NOT NULL AND image_status != 'rejected' "
             "ORDER BY last_updated_at DESC LIMIT 1"
         ))
     if not pending:
-        fail("No image-approved lineage rows found — approve some images in the local app first")
+        fail("No designs with an image found — run 03 first")
         conn.close()
         return
 

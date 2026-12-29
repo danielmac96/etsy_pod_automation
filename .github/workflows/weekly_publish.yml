@@ -21,7 +21,6 @@ jobs:
         env:
           PRINTIFY_API_KEY: ${{ secrets.PRINTIFY_API_KEY }}
           PRINTIFY_SHOP_ID: ${{ secrets.PRINTIFY_SHOP_ID }}
-          AUTO_PUBLISH: ${{ vars.AUTO_PUBLISH || '0' }}
 
       - name: Send published confirmation email
         run: python scripts/05_notify.py

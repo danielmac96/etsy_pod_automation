@@ -1,6 +1,6 @@
-"""Generate Etsy product copy (title, description, tags) for every approved image.
+"""Generate Etsy product copy (title, description, tags) for every generated image.
 
-Reads from pod.db (lineage rows where image_status='approved' and no etsy_title yet),
+Reads from pod.db (stage 'copy_gen': image exists, not rejected, no etsy_title yet),
 calls Gemini, writes etsy_title / etsy_description / etsy_tags_json back to lineage.
 """
 from __future__ import annotations

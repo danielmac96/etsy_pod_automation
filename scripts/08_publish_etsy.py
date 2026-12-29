@@ -1,9 +1,8 @@
 """Publish approved Printify drafts to Etsy through the Printify API.
 
-This replaces the manual "open Printify, click Publish" step. The cost
-gate stays: only rows the user approved in the local app's Publish tab
-(publish_status='approved') are published — unless AUTO_PUBLISH=1, in
-which case every freshly drafted row is swept through the gate first.
+This replaces the manual "open Printify, click Publish" step. Only products
+a person approved at the dashboard's final-product check are published;
+there is no switch to skip it.
 
 After a successful publish, Printify creates the Etsy listing
 asynchronously; 07_track_stats.py auto-detects the listing URL by title
@@ -25,7 +24,6 @@ sys.path.insert(0, str(SCRIPT_DIR))
 sys.path.insert(0, str(PROJECT_ROOT))
 from src import db as pod_db
 from src import printify
-from src.config import auto_publish
 
 load_dotenv()
 
@@ -37,13 +35,6 @@ DB_PATH = os.environ.get("POD_DB_PATH", "pod.db")
 def main() -> None:
     conn = pod_db.connect(DB_PATH)
     pod_db.run_migrations(conn)
-
-    if auto_publish():
-        swept = pod_db.lineage_pending_for_stage(conn, "publish_review")
-        for row in swept:
-            pod_db.lineage_set_publish_status(conn, row["lineage_id"], "approved")
-        if swept:
-            print(f"AUTO_PUBLISH=1 — auto-approved {len(swept)} drafted design(s) for publishing.")
 
     candidates = pod_db.lineage_pending_for_stage(conn, "publish")
     published = 0
@@ -58,6 +49,11 @@ def main() -> None:
             print(f"Skip {lineage_id[:8]}: cannot parse product id from "
                   f"{row['printify_draft_url']!r}")
             failures.append(title)
+            continue
+        try:
+            pod_db.lineage_assert_approved(conn, lineage_id, "publish")
+        except pod_db.ApprovalRequired as e:
+            print(f"Skip: {e}")
             continue
         try:
             printify.publish_product(PRINTIFY_KEY, SHOP_ID, product_id)

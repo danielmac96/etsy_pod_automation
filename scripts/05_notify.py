@@ -1,8 +1,8 @@
 """Stage-aware notification email for the weekly Etsy POD pipeline.
 
-Reads `notify_context.json` written by 02/03/04/06. For prompts and images
-stages it builds a per-design HTML summary (inline ImgBB thumbnails on
-Wednesday) and links to the local Streamlit app at LOCAL_APP_URL.
+Reads `notify_context.json` written by 02/03/04/06/08. The two human checks
+(ideas and finished products) get a per-item summary that links to the matching
+dashboard page at LOCAL_APP_URL. Other stages get a short update.
 """
 from __future__ import annotations
 
@@ -62,10 +62,10 @@ def _shell(title: str, app_link: str, intro: str, body_html: str) -> str:
 
 
 def render_prompts() -> tuple[str, str, str]:
-    subject = f"[Etsy Pipeline] {count} prompts ready to approve — {date_str}"
+    subject = f"[Etsy Pipeline] {count} product ideas to approve — {date_str}"
     plain = (
         f"{detail}\n\n"
-        f"Open the local approval app: {LOCAL_APP_URL}/?tab=prompts\n\n"
+        f"Open the local approval app: {LOCAL_APP_URL}/?tab=ideas\n\n"
         + "\n\n".join(
             f"[{i.get('category','?')}] {i.get('prompt','')[:200]}"
             for i in items
@@ -88,66 +88,24 @@ def render_prompts() -> tuple[str, str, str]:
         "</table>"
     )
     html_doc = _shell(
-        title=f"{count} prompts ready to approve",
-        app_link=f"{LOCAL_APP_URL}/?tab=prompts",
+        title=f"{count} product ideas to approve",
+        app_link=f"{LOCAL_APP_URL}/?tab=ideas",
         intro=detail or f"{count} prompts generated this week.",
         body_html=body_html,
     )
     return subject, plain, html_doc
 
 
-def render_images() -> tuple[str, str, str]:
-    subject = f"[Etsy Pipeline] {count} images ready to approve — {date_str}"
-    plain = (
-        f"{detail}\n\n"
-        f"Open the local approval app: {LOCAL_APP_URL}/?tab=images\n\n"
-        + "\n\n".join(
-            f"[{i.get('category','?')}] {i.get('prompt','')[:160]}\n  {i.get('image_url','')}"
-            for i in items
-        )
-    )
-    cards = []
-    for i in items:
-        img = i.get("image_url") or ""
-        cards.append(
-            f"""<td style="vertical-align:top;padding:8px;width:33%">
-                  <a href="{_esc(img)}">
-                    <img src="{_esc(img)}" alt="" style="width:100%;border-radius:8px;display:block">
-                  </a>
-                  <div style="font-size:12px;color:#555;margin-top:6px">
-                    <strong>{_esc(i.get('category',''))}</strong> ·
-                    <code>{_esc((i.get('lineage_id') or '')[:8])}</code>
-                  </div>
-                  <div style="font-size:13px;line-height:1.4;margin-top:4px">
-                    {_esc(_truncate(i.get('prompt',''), 180))}
-                  </div>
-                </td>"""
-        )
-    rows_html = ""
-    for chunk in [cards[k:k+3] for k in range(0, len(cards), 3)]:
-        while len(chunk) < 3:
-            chunk.append("<td></td>")
-        rows_html += "<tr>" + "".join(chunk) + "</tr>"
-    body_html = f'<table style="width:100%;border-collapse:collapse">{rows_html}</table>'
-    html_doc = _shell(
-        title=f"{count} images ready to approve",
-        app_link=f"{LOCAL_APP_URL}/?tab=images",
-        intro=detail or f"{count} images generated this week.",
-        body_html=body_html,
-    )
-    return subject, plain, html_doc
-
-
 def render_drafts() -> tuple[str, str, str]:
-    subject = f"[Etsy Pipeline] {count} Printify drafts ready — {date_str}"
+    subject = f"[Etsy Pipeline] {count} finished products to approve — {date_str}"
     plain = (
         f"{detail}\n\n"
-        f"Open the local approval app: {LOCAL_APP_URL}/?tab=drafts\n\n"
+        f"Open the local approval app: {LOCAL_APP_URL}/?tab=products\n\n"
         + "\n\n".join(
             f"- {i.get('etsy_title','(no title)')}\n  {i.get('printify_draft_url','')}"
             for i in items
         )
-        + "\n\nSunday's stats sync auto-detects new Etsy listings by title."
+        + "\n\nNothing is published to Etsy until you approve it."
     )
     rows_html = "\n".join(
         f"""<tr>
@@ -163,12 +121,12 @@ def render_drafts() -> tuple[str, str, str]:
     body_html = (
         f'<table style="width:100%;border-collapse:collapse">{rows_html}</table>'
         '<p style="color:#666;font-size:13px;margin-top:16px">'
-        "Sunday's stats sync auto-detects new Etsy listings by title — paste manually only if you can't wait."
+        "Nothing is published to Etsy until you approve it."
         "</p>"
     )
     html_doc = _shell(
-        title=f"{count} Printify drafts ready",
-        app_link=f"{LOCAL_APP_URL}/?tab=drafts",
+        title=f"{count} finished products to approve",
+        app_link=f"{LOCAL_APP_URL}/?tab=products",
         intro=detail or f"{count} drafts created.",
         body_html=body_html,
     )
@@ -192,7 +150,6 @@ def render_default() -> tuple[str, str, str]:
 
 renderers = {
     "prompts": render_prompts,
-    "images":  render_images,
     "drafts":  render_drafts,
 }
 subject, plain_body, html_body = renderers.get(stage, render_default)()

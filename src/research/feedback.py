@@ -22,7 +22,8 @@ def _format_rejections(signal: dict) -> list[str]:
         for r in by_cat:
             lines.append(
                 f"  - {r['category']}: {r['prompts_rejected']} prompt(s), "
-                f"{r['images_rejected']} image(s) rejected"
+                f"{r['images_rejected']} image(s), "
+                f"{r['products_rejected']} finished product(s) rejected"
             )
 
     samples = rejections.get("recent_rejected_prompts") or []

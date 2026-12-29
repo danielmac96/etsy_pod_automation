@@ -7,6 +7,7 @@ profile, etc. are configured once in Printify → Manage My Stores).
 """
 from __future__ import annotations
 
+import json
 import re
 from typing import Optional
 
@@ -134,3 +135,28 @@ def get_product(api_key: str, shop_id: str, product_id: str, *, timeout: int = 6
     )
     r.raise_for_status()
     return r.json()
+
+
+def product_review_fields(product: dict) -> dict:
+    """Lineage fields for check 2 from a Printify product response.
+
+    Mockups selected for publishing win over the rest, default first. cost_cents
+    is the highest production cost among the enabled variants. Values Printify
+    has not returned yet (mockups can lag) are left out.
+    """
+    images = [i for i in product.get("images") or [] if i.get("src")]
+    images = [i for i in images if i.get("is_selected_for_publishing")] or images
+    images.sort(key=lambda i: not i.get("is_default"))
+    mockups = list(dict.fromkeys(i["src"] for i in images))
+    enabled = [v for v in product.get("variants") or [] if v.get("is_enabled")]
+    prices = [v["price"] for v in enabled if v.get("price")]
+    costs = [v["cost"] for v in enabled if v.get("cost")]
+
+    fields: dict = {}
+    if mockups:
+        fields["mockup_urls_json"] = json.dumps(mockups)
+    if prices:
+        fields["price_cents"] = min(prices)
+    if costs:
+        fields["cost_cents"] = max(costs)
+    return fields
