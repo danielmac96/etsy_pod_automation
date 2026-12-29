@@ -136,7 +136,7 @@ def inspect_all_files():
 
 def pipeline_state():
     section("POD.DB PIPELINE STATE")
-    conn, _, db_path = _open_db()
+    conn, _db, db_path = _open_db()
     info(f"Path: {db_path}")
     blank()
 
@@ -165,10 +165,8 @@ def pipeline_state():
     blank()
     if counts["Prompts unreviewed"]:
         warn(f"{counts['Prompts unreviewed']} prompts awaiting approval — open `streamlit run scripts/approve_app.py`")
-    if counts["Images unreviewed"]:
-        warn(f"{counts['Images unreviewed']} images awaiting approval — open the local app")
-    if counts["Awaiting publish OK"]:
-        warn(f"{counts['Awaiting publish OK']} drafts awaiting publish approval — open dashboard check 2")
+    if counts["Awaiting check 2"]:
+        warn(f"{counts['Awaiting check 2']} finished products awaiting check 2 — open the dashboard")
     if counts["Publish approved"]:
         warn(f"{counts['Publish approved']} drafts approved — run 08_publish_etsy.py (or wait for Friday's workflow)")
 
