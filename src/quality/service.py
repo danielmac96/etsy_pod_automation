@@ -140,8 +140,9 @@ def run_checks(
     ]
     image_findings, seen = _image_findings(row, headline, fetch or fetch_image, read or read_image)
     findings += image_findings
+    expected = checks.expected_text(row["prompt_text"], headline)
     findings += checks.check_protected_phrases({
-        "design": f"{checks.expected_text(row['prompt_text'], headline) or ''} | {seen}",
+        "design": f"{expected.slogan} | {expected.labels} | {seen}" if expected else seen,
         "title": title,
         "tags": " | ".join(tags),
         "description": description,
