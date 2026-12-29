@@ -354,3 +354,15 @@ def check_image_file(data: bytes, *, print_width_in: float, colors: list[str]) -
         bg = Finding("transparency", WARN,
                      "The background is not transparent. A box may show on white shirts.")
     return [file_finding, res, bg]
+
+
+def check_shirt_colors(wanted: list[str], readable: list[str]) -> list[Finding]:
+    hidden = [c.strip() for c in wanted if c.strip() and c.strip() not in readable]
+    if not readable:
+        return [Finding("shirt_colors", FAIL,
+                        f"The design can't be seen on any shirt color ({', '.join(hidden)}).")]
+    if hidden:
+        return [Finding("shirt_colors", WARN,
+                        f"Sold on {', '.join(readable)} only. The design can't be seen on "
+                        f"{', '.join(hidden)}.")]
+    return [Finding("shirt_colors", PASS, "The design can be seen on every shirt color.")]

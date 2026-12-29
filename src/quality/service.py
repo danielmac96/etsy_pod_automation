@@ -11,6 +11,7 @@ import requests
 from src import db
 from src.config import env_flag, env_float
 from src.quality import checks
+from src.print_prep import on_white, readable_colors
 from src.quality.checks import BLOCKING, ERROR, WARN, Finding
 
 # Bump when a rule changes, so products checked under the old rules are rechecked.
@@ -71,9 +72,8 @@ def read_image(data: bytes) -> dict:
     from src.gemini_client import generate_json
 
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-    mime = "image/png" if data.startswith(b"\x89PNG") else "image/jpeg"
     return generate_json(client, _VISION_PROMPT, schema=_VISION_SCHEMA, temperature=0.0,
-                         image_bytes=data, image_mime_type=mime)
+                         image_bytes=data)
 
 
 def _reason(e: Exception) -> str:
@@ -98,9 +98,10 @@ def _image_findings(row, headline, fetch, read) -> tuple[list[Finding], str]:
     out = checks.check_image_file(data, print_width_in=width, colors=colors)
     if out[0].severity in BLOCKING:
         return out, ""
+    out += checks.check_shirt_colors(colors, readable_colors(data, colors))
 
     try:
-        vision = read(data)
+        vision = read(on_white(data))
         seen = str(vision["text_seen"])
         brands = [str(b) for b in vision.get("brands") or []]
         risk = str(vision.get("phrase_risk") or "").strip()

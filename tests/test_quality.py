@@ -20,7 +20,7 @@ TAGS = [f"gym tag {i}" for i in range(13)]
 
 def image(size=3600, background=(0, 0, 0, 0), fmt="PNG") -> bytes:
     img = Image.new("RGBA", (size, size), background)
-    img.paste((200, 0, 0, 255), (size // 4, size // 4, size // 2, size // 2))
+    img.paste((230, 90, 60, 255), (size // 4, size // 4, size // 2, size // 2))
     out = io.BytesIO()
     (img if fmt == "PNG" else img.convert("RGB")).save(out, fmt)
     return out.getvalue()
