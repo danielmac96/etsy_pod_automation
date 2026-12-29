@@ -23,6 +23,7 @@ from typing import Any, Iterator
 
 import requests
 
+from src.etsy_auth import api_key_header
 from src.schemas import EtsyListing
 
 LOG = logging.getLogger("etsy_client")
@@ -70,6 +71,10 @@ class SearchResult:
 
 class QuotaExceededError(RuntimeError):
     pass
+
+
+class EtsyAuthError(RuntimeError):
+    """Etsy refused the credentials, so every later request would fail too."""
 
 
 # ── client ────────────────────────────────────────────────────────────────────
@@ -227,7 +232,8 @@ class EtsyClient:
         self._bucket.acquire()
 
         url = BASE_URL + endpoint
-        headers = {"x-api-key": self.api_key, "Accept": "application/json"}
+        headers = {"x-api-key": api_key_header(self.api_key, self.shared_secret),
+                   "Accept": "application/json"}
         last_exc: Exception | None = None
         for attempt in range(self.max_attempts):
             try:
@@ -255,6 +261,11 @@ class EtsyClient:
                             r.status_code, endpoint, attempt + 1, self.max_attempts)
                 self._sleep(2 ** attempt)
                 continue
+            if r.status_code in (401, 403):
+                raise EtsyAuthError(
+                    f"Etsy refused the API key ({r.status_code}): {r.text[:200]} "
+                    f"Check ETSY_API_KEY (keystring) and ETSY_SHARED_SECRET."
+                )
             r.raise_for_status()
         if last_exc is not None:
             raise last_exc

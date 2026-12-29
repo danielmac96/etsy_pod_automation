@@ -20,6 +20,27 @@ from pathlib import Path
 
 import requests
 
+
+def api_key_header(api_key: str | None = None, shared_secret: str | None = None) -> str:
+    """Value for Etsy's `x-api-key` header: "<keystring>:<shared_secret>".
+
+    Etsy has rejected requests without the shared secret since 2026-02-09.
+    Defaults to ETSY_API_KEY and ETSY_SHARED_SECRET. An ETSY_API_KEY that
+    already holds "keystring:secret" is sent as it is.
+    """
+    key = (os.environ.get("ETSY_API_KEY", "") if api_key is None else api_key).strip()
+    secret = (os.environ.get("ETSY_SHARED_SECRET", "") if shared_secret is None
+              else shared_secret).strip()
+    if not key or ":" in key or not secret:
+        return key
+    return f"{key}:{secret}"
+
+
+def keystring(api_key: str) -> str:
+    """The key without its secret, which is what OAuth expects as client_id."""
+    return api_key.split(":", 1)[0].strip()
+
+
 TOKEN_URL = "https://api.etsy.com/v3/public/oauth/token"
 _CACHE_PATH = Path(os.environ.get(
     "ETSY_TOKEN_CACHE",
@@ -49,9 +70,9 @@ def refresh_access_token(api_key: str, refresh_token: str) -> dict:
     token payload ({access_token, refresh_token, expires_in, ...})."""
     r = requests.post(
         TOKEN_URL,
-        json={
+        data={
             "grant_type": "refresh_token",
-            "client_id": api_key,
+            "client_id": keystring(api_key),
             "refresh_token": refresh_token,
         },
         timeout=30,

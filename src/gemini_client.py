@@ -11,8 +11,8 @@ from google.genai import types as genai_types
 _FALLBACK_MODELS = [
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
-    "gemini-2.0-flash-lite",
-    "gemini-2.0-flash",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
 ]
 
 
@@ -26,7 +26,7 @@ def generate_json(
     image_bytes: bytes | None = None,
     image_mime_type: str = "image/png",
 ) -> Any:
-    """Call Gemini with JSON output mode, retrying on 503 and falling back on 429.
+    """Call Gemini with JSON output mode, retrying on 503 and falling back on 429 or 404.
 
     Pass image_bytes for multimodal calls (e.g. the 03 image pre-screen).
     """
@@ -67,6 +67,9 @@ def generate_json(
                 elif "429" in err or "RESOURCE_EXHAUSTED" in err:
                     print(f"    Gemini 429 quota exhausted on {m}, trying next model…")
                     break  # move to next model
+                elif "404" in err or "NOT_FOUND" in err:
+                    print(f"    Gemini model {m} is not available, trying next model…")
+                    break
                 else:
                     raise
         else:
