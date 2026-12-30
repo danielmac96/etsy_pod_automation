@@ -33,7 +33,7 @@ from src.print_prep import CannotPrepare, on_white, prepare
 
 load_dotenv()
 
-DB_PATH = os.environ.get("POD_DB_PATH", "pod.db")
+DB_PATH = db.shop_path()
 UPLOAD_ATTEMPTS = 3
 # Stop paying for new images once hosting looks down.
 MAX_HOSTING_FAILURES_IN_A_ROW = 2

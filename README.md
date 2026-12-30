@@ -21,7 +21,7 @@ research_runs → themes → etsy_probes → etsy_listings → concepts → desi
                                               load_feedback_signal (next week)
 ```
 
-- **`pod.db` (SQLite)** — sole system of record: analytical brain + human approval state. Eight tables capture the unbroken chain from theme → published listing → weekly stats deltas. Committed to git by every workflow so state survives across runs.
+- **`data/shop.db` (SQLite)** — a file on your computer, started from `pod.db` and never sent to GitHub. Sole system of record: analytical brain + human approval state. Eight tables capture the unbroken chain from theme → published listing → weekly stats deltas. Backed up daily to `data/backups`.
 - **Local Streamlit app** (`scripts/approve_app.py`) — the only human UI (both checks, listings and stats)
 - **Gemini 4 Carbon** — themes, probes, concepts, synthesis, copy
 - **Etsy v3 (REST or MCP) + Printify v1** — market data + draft creation
@@ -57,21 +57,13 @@ python scripts/test_pipeline.py
 
 After the first weekly cycle, `01_research.py` (no `--cold-start`) loads `listing_stats`, computes the feedback signal, and biases ~40% of next week's themes toward winners.
 
-## Weekly schedule (GitHub Actions)
+## Where it runs
 
-| Schedule | Workflow | Action |
-|----------|----------|--------|
-| Mon 9am EST | `weekly.yml` | `01 → 02 → 05` (research + prompts + email) |
-| Wed 9am EST | `weekly_images.yml` | `03 → 04 → 06 → 05` (images + copy + Printify products, from approved ideas) |
-| Fri 9am EST | `weekly_publish.yml` | `08 → 05` (publish approved products) |
-| Wed ~9:30am | `etsy_stats.yml` | `07` mid-week stats sync |
-| Sun 9am EST | `weekly_stats.yml` | `07` auto-detect Etsy URLs + stats sync |
-
-Each workflow commits `pod.db` after running, so state stays in sync with the local app. API keys live in **Settings → Secrets and variables → Actions**.
+Everything runs on your computer, and Claude's scheduled tasks add ideas, drawings and listing text through `scripts/claude_shop.py`. See [docs/local_shop.md](./docs/local_shop.md).
 
 ## Etsy MCP (optional; needs `RESEARCH_USE_ETSY=1` and `ETSY_USE_MCP=1`)
 
-The `.mcp.json` configures a local Etsy MCP server (`mcp/etsy-mcp-server`) exposing `search_listings`, `get_trending_listings`, `get_shop` / `get_shop_listings`, `get_listing`, and `search_shops`. When both are set, `01_research.py` enriches theme generation with current Etsy trending tags. The REST `EtsyClient` is the default fallback (used by GitHub Actions, which have no local MCP server).
+The `.mcp.json` configures a local Etsy MCP server (`mcp/etsy-mcp-server`) exposing `search_listings`, `get_trending_listings`, `get_shop` / `get_shop_listings`, `get_listing`, and `search_shops`. When both are set, `01_research.py` enriches theme generation with current Etsy trending tags. The REST `EtsyClient` is the default fallback.
 
 ## Tests
 
@@ -81,4 +73,4 @@ pytest tests/      # no network required
 
 ## Operational notes
 
-See [CLAUDE.md](./CLAUDE.md) for the full per-script contract, env-var matrix, GitHub Actions schedule, `pod.db` schema, code conventions, and cold-start vs. warm-start behavior.
+See [CLAUDE.md](./CLAUDE.md) for the full per-script contract, env-var matrix, `pod.db` schema, code conventions, and cold-start vs. warm-start behavior.

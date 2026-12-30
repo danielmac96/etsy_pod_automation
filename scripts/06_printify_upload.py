@@ -31,7 +31,7 @@ load_dotenv()
 
 PRINTIFY_KEY = os.environ["PRINTIFY_API_KEY"]
 SHOP_ID = os.environ["PRINTIFY_SHOP_ID"]
-DB_PATH = os.environ.get("POD_DB_PATH", "pod.db")
+DB_PATH = db.shop_path()
 
 BLUEPRINT_ID = int(os.environ.get("PRINTIFY_BLUEPRINT_ID", "6"))            # Gildan 5000
 PRINT_PROVIDER_ID = int(os.environ.get("PRINTIFY_PRINT_PROVIDER_ID", "99")) # Printify Choice

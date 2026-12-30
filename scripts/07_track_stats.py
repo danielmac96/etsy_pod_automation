@@ -37,7 +37,7 @@ load_dotenv()
 ETSY_KEY = os.environ.get("ETSY_API_KEY", "")
 ETSY_TOKEN = get_access_token()
 ETSY_SHOP_ID = os.environ.get("ETSY_SHOP_ID", "")
-DB_PATH = os.environ.get("POD_DB_PATH", "pod.db")
+DB_PATH = db.shop_path()
 
 LISTING_ID_RE = re.compile(r"/listing/(\d+)")
 ETSY_BASE = "https://openapi.etsy.com/v3/application"

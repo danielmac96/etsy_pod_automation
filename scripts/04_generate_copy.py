@@ -23,7 +23,7 @@ from src.quality.checks import clean_tags, clean_title, with_disclosures
 
 load_dotenv()
 
-DB_PATH = os.environ.get("POD_DB_PATH", "pod.db")
+DB_PATH = db.shop_path()
 
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 

@@ -31,7 +31,6 @@ from src.config import research_uses_etsy  # noqa: E402
 
 load_dotenv()
 
-DB_PATH_DEFAULT = str(PROJECT_ROOT / "pod.db")
 
 
 # ── display helpers ─────────────────────────────────────────────────────────────
@@ -53,7 +52,7 @@ def blank():   print()
 
 def _open_db():
     from src import db as _db
-    db_path = Path(os.environ.get("POD_DB_PATH") or DB_PATH_DEFAULT)
+    db_path = _db.shop_path()
     conn = _db.connect(db_path)
     _db.run_migrations(conn)
     return conn, _db, db_path

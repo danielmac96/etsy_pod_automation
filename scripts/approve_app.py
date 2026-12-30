@@ -8,13 +8,12 @@ Check 2, Final products: approve or reject each finished product before it is
 published to Etsy. Both are per item on purpose: Etsy requires individual human
 review, so there is no "approve all".
 
-Reads and writes pod.db only through the src/db.py helpers.
+Reads and writes the shop database only through the src/db.py helpers.
 """
 from __future__ import annotations
 
 import hashlib
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -27,7 +26,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from src import db as pod_db, publishing, quality  # noqa: E402
 from src.quality.panel import render_checks  # noqa: E402
 
-DB_PATH = os.environ.get("POD_DB_PATH", str(PROJECT_ROOT / "pod.db"))
+DB_PATH = str(pod_db.shop_path())
 
 
 # ── shared helpers ────────────────────────────────────────────────────────────
@@ -41,7 +40,7 @@ def get_conn():
 
 def _key(name: str, row, value) -> str:
     """Widget key that changes with the stored value, so a field always starts
-    from what is in pod.db and never from an older version of the item."""
+    from what is in the database and never from an older version of the item."""
     return f"{name}_{row['lineage_id']}_{hashlib.sha1(repr(value).encode()).hexdigest()[:8]}"
 
 
@@ -51,19 +50,6 @@ def _dollars(cents: int | None) -> str:
 
 def _count(stage: str) -> int:
     return len(pod_db.lineage_pending_for_stage(get_conn(), stage))
-
-
-def _git(*args: str) -> tuple[int, str]:
-    proc = subprocess.run(
-        ["git", *args], cwd=PROJECT_ROOT,
-        capture_output=True, text=True,
-    )
-    return proc.returncode, (proc.stdout + proc.stderr).strip()
-
-
-def _checkpoint_wal() -> None:
-    """Flush WAL writes back to pod.db so git sees the latest approvals."""
-    get_conn().execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
 
 def _run_script(script_name: str, log_area) -> int:
@@ -361,17 +347,6 @@ page = st.sidebar.radio(
     index=list(PAGES).index(linked) if linked in PAGES else 0,
 )
 
-with st.sidebar.expander("Sync with GitHub"):
-    st.caption(f"Database: `{DB_PATH}`")
-    if st.button("Pull latest pod.db"):
-        _checkpoint_wal()
-        rc, out = _git("pull", "--rebase")
-        st.code(out or f"exit {rc}")
-    if st.button("Push approvals"):
-        _checkpoint_wal()
-        _git("add", "pod.db")
-        rc_c, out_c = _git("commit", "-m", "approvals: dashboard")
-        rc_p, out_p = _git("push")
-        st.code((out_c + "\n" + out_p).strip() or f"commit={rc_c} push={rc_p}")
+st.sidebar.caption(f"Database: `{DB_PATH}`")
 
 PAGES[page][1]()
