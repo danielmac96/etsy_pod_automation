@@ -53,10 +53,10 @@ def blank():   print()
 
 def _open_db():
     from src import db as _db
-    db_path = os.environ.get("POD_DB_PATH") or DB_PATH_DEFAULT
+    db_path = Path(os.environ.get("POD_DB_PATH") or DB_PATH_DEFAULT)
     conn = _db.connect(db_path)
     _db.run_migrations(conn)
-    return conn, _db, _db.describe_path(db_path)
+    return conn, _db, db_path
 
 
 # ── checkpoint file inspection ─────────────────────────────────────────────────
@@ -436,7 +436,7 @@ def db_state():
     tables = [
         "research_runs", "themes", "etsy_probes", "etsy_listings",
         "concepts", "design_briefs", "lineage", "listing_stats",
-        "product_checks", "etsy_publish_jobs",
+        "schema_migrations",
     ]
     for t in tables:
         n = conn.execute(f"SELECT COUNT(*) AS n FROM {t}").fetchone()["n"]

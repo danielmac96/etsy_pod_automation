@@ -6,11 +6,7 @@ probes, listings, concepts, briefs, stats) and the human-approval state
 finished products). The Streamlit
 local app at scripts/approve_app.py is the human UI.
 
-connect() also accepts the address of the shop's Supabase database, which has the
-same tables (supabase/migrations). There, only the shop owner's sign-in on the
-approval page can approve or reject; the database refuses it from any script.
-
-SQLite migration files live under migrations/ and are applied in lexical order.
+Migration files live under migrations/ and are applied in lexical order.
 schema_migrations is bootstrapped here in code to avoid a chicken-and-egg
 with the first migration file.
 """
@@ -21,7 +17,7 @@ import json
 import sqlite3
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -32,26 +28,9 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _weeks_ago(weeks: int) -> str:
-    return (datetime.now(timezone.utc) - timedelta(weeks=weeks)).isoformat(timespec="seconds")
-
-
 # ── connection ────────────────────────────────────────────────────────────────
 
-def is_postgres_url(path: str | Path) -> bool:
-    return str(path).startswith(("postgres://", "postgresql://"))
-
-
-def describe_path(path: str | Path) -> str:
-    """The database's name for logs. A Postgres address holds a password."""
-    return "Supabase" if is_postgres_url(path) else str(path)
-
-
 def connect(path: str | Path = "pod.db", *, check_same_thread: bool = True) -> sqlite3.Connection:
-    """Open pod.db, or the Supabase database when path is a postgresql:// address."""
-    if is_postgres_url(path):
-        from src import pg  # only needed for Supabase
-        return pg.Connection(str(path))
     conn = sqlite3.connect(str(path), check_same_thread=check_same_thread)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
@@ -59,22 +38,7 @@ def connect(path: str | Path = "pod.db", *, check_same_thread: bool = True) -> s
     return conn
 
 
-def begin_locked(conn, lineage_id: str) -> None:
-    """Start a transaction in which nobody else can change this design."""
-    if getattr(conn, "is_postgres", False):
-        conn.begin()
-        try:
-            conn.execute("SELECT 1 FROM lineage WHERE lineage_id = ? FOR UPDATE", (lineage_id,))
-        except BaseException:
-            conn.rollback()
-            raise
-    else:
-        conn.execute("BEGIN IMMEDIATE")
-
-
 def run_migrations(conn: sqlite3.Connection, migrations_dir: Path = MIGRATIONS_DIR) -> list[str]:
-    if getattr(conn, "is_postgres", False):
-        return []  # supabase/migrations is applied through Supabase, not by scripts
     conn.execute(
         "CREATE TABLE IF NOT EXISTS schema_migrations ("
         "filename TEXT PRIMARY KEY, applied_at TEXT NOT NULL)"
@@ -82,6 +46,9 @@ def run_migrations(conn: sqlite3.Connection, migrations_dir: Path = MIGRATIONS_D
     conn.commit()
     applied = {r["filename"] for r in conn.execute("SELECT filename FROM schema_migrations")}
     newly: list[str] = []
+    # Only pod.db (SQLite) migration files are digit-prefixed (e.g. "0001_init.sql").
+    # Other *.sql files in this dir (like supabase_schema.sql) target other engines
+    # and are applied manually — never load them into SQLite.
     for f in sorted(migrations_dir.glob("[0-9]*.sql")):
         if f.name in applied:
             continue
@@ -246,15 +213,10 @@ def insert_listings(conn, listings: list[EtsyListingRow]) -> int:
         for L in listings
     ]
     conn.executemany(
-        "INSERT INTO etsy_listings(listing_id, probe_id, title, tags_json, "
+        "INSERT OR REPLACE INTO etsy_listings(listing_id, probe_id, title, tags_json, "
         "price_usd, currency_code, num_favorers, views, shop_id, taxonomy_path_json, "
         "is_digital, is_personalizable, creation_tsz, listing_url, primary_image_url) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-        "ON CONFLICT(listing_id, probe_id) DO UPDATE SET "
-        + ", ".join(f"{c} = excluded.{c}" for c in (
-            "title", "tags_json", "price_usd", "currency_code", "num_favorers", "views",
-            "shop_id", "taxonomy_path_json", "is_digital", "is_personalizable",
-            "creation_tsz", "listing_url", "primary_image_url")),
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         rows,
     )
     conn.commit()
@@ -632,13 +594,13 @@ def record_stats(conn, lineage_id: str, views: int, favorites: int) -> int:
     ).fetchone()
     views_delta = (views - prev["views"]) if prev else None
     favorites_delta = (favorites - prev["favorites"]) if prev else None
-    snapshot_id = conn.execute(
+    cur = conn.execute(
         "INSERT INTO listing_stats(lineage_id, snapshot_at, views, favorites, "
-        "views_delta, favorites_delta) VALUES (?, ?, ?, ?, ?, ?) RETURNING snapshot_id",
+        "views_delta, favorites_delta) VALUES (?, ?, ?, ?, ?, ?)",
         (lineage_id, _now(), views, favorites, views_delta, favorites_delta),
-    ).fetchone()["snapshot_id"]
+    )
     conn.commit()
-    return snapshot_id
+    return cur.lastrowid
 
 
 # ── feedback signal ───────────────────────────────────────────────────────────
@@ -665,12 +627,12 @@ def get_top_performers(conn, weeks: int = 4, limit: int = 8) -> list[dict]:
         JOIN lineage l            ON l.lineage_id = s.lineage_id
         LEFT JOIN design_briefs b ON b.brief_id   = l.brief_id
         WHERE s.favorites_delta IS NOT NULL
-          AND s.snapshot_at >= ?
-        GROUP BY l.lineage_id, b.brief_id
+          AND s.snapshot_at >= datetime('now', ?)
+        GROUP BY l.lineage_id
         ORDER BY fav_total DESC
         LIMIT ?
         """,
-        (_weeks_ago(weeks), limit),
+        (f"-{weeks * 7} days", limit),
     ).fetchall()
     return [dict(r) for r in rows]
 
@@ -682,7 +644,7 @@ def load_rejection_signal(conn, weeks: int = 4) -> dict:
     Rejections accumulate before the first listing ever ships, so this is
     available even during a cold start (unlike listing_stats).
     """
-    cutoff = _weeks_ago(weeks)
+    cutoff = f"-{weeks * 7} days"
 
     by_category = conn.execute(
         """
@@ -692,11 +654,9 @@ def load_rejection_signal(conn, weeks: int = 4) -> dict:
                SUM(CASE WHEN publish_status = 'rejected' THEN 1 ELSE 0 END) AS products_rejected
         FROM lineage
         WHERE 'rejected' IN (prompt_status, image_status, publish_status)
-          AND last_updated_at >= ?
+          AND last_updated_at >= datetime('now', ?)
         GROUP BY COALESCE(category, '?')
-        ORDER BY COUNT(CASE WHEN prompt_status = 'rejected' THEN 1 END)
-               + COUNT(CASE WHEN image_status = 'rejected' THEN 1 END)
-               + COUNT(CASE WHEN publish_status = 'rejected' THEN 1 END) DESC
+        ORDER BY prompts_rejected + images_rejected + products_rejected DESC
         """,
         (cutoff,),
     ).fetchall()
@@ -710,7 +670,7 @@ def load_rejection_signal(conn, weeks: int = 4) -> dict:
         FROM lineage
         WHERE 'rejected' IN (prompt_status, image_status, publish_status)
           AND prompt_text IS NOT NULL
-          AND last_updated_at >= ?
+          AND last_updated_at >= datetime('now', ?)
         ORDER BY last_updated_at DESC
         LIMIT 12
         """,
@@ -736,13 +696,11 @@ def load_rejection_signal(conn, weeks: int = 4) -> dict:
 def _recent_themes(conn) -> list[dict]:
     rows = conn.execute(
         """
-        SELECT theme_name, cultural_tension, run_id
+        SELECT DISTINCT theme_name, cultural_tension, run_id
         FROM themes
-        WHERE created_at >= ?
-        GROUP BY theme_name, cultural_tension, run_id
-        ORDER BY MAX(created_at) DESC
-        """,
-        (_weeks_ago(8),),
+        WHERE created_at >= datetime('now', '-56 days')
+        ORDER BY created_at DESC
+        """
     ).fetchall()
     return [dict(r) for r in rows]
 
@@ -771,7 +729,8 @@ def load_feedback_signal(conn, weeks: int = 4, *, use_etsy_stats: bool = True) -
             "rejection_signal": rejection_signal,
         }
 
-    cutoff = _weeks_ago(weeks)
+    cutoff_days = weeks * 7
+    cutoff = f"-{cutoff_days} days"
 
     top_rows = conn.execute(
         """
@@ -781,7 +740,7 @@ def load_feedback_signal(conn, weeks: int = 4, *, use_etsy_stats: bool = True) -
         JOIN lineage l ON l.lineage_id = s.lineage_id
         JOIN design_briefs b ON b.brief_id = l.brief_id
         WHERE s.favorites_delta IS NOT NULL
-          AND s.snapshot_at >= ?
+          AND s.snapshot_at >= datetime('now', ?)
         GROUP BY b.brief_id
         ORDER BY fav_total DESC
         LIMIT 5
@@ -820,27 +779,27 @@ def load_feedback_signal(conn, weeks: int = 4, *, use_etsy_stats: bool = True) -
         """
     ).fetchall()
 
-    briefs = conn.execute(
+    tag_rows = conn.execute(
         """
-        SELECT b.brief_id, b.style_tags_json,
-               COALESCE(SUM(s.favorites_delta), 0) AS fav_total
-        FROM listing_stats s
-        JOIN lineage l ON l.lineage_id = s.lineage_id
-        JOIN design_briefs b ON b.brief_id = l.brief_id
-        WHERE s.favorites_delta IS NOT NULL
-        GROUP BY b.brief_id
+        WITH ranked AS (
+            SELECT b.brief_id, b.style_tags_json,
+                   COALESCE(SUM(s.favorites_delta), 0) AS fav_total
+            FROM listing_stats s
+            JOIN lineage l ON l.lineage_id = s.lineage_id
+            JOIN design_briefs b ON b.brief_id = l.brief_id
+            WHERE s.favorites_delta IS NOT NULL
+            GROUP BY b.brief_id
+        )
+        SELECT j.value AS tag,
+               COUNT(*) AS frequency,
+               AVG(r.fav_total) AS avg_favorites_delta
+        FROM ranked r, json_each(r.style_tags_json) j
+        WHERE r.fav_total > 0
+        GROUP BY tag
+        ORDER BY avg_favorites_delta DESC, frequency DESC
+        LIMIT 10
         """
     ).fetchall()
-    totals: dict[str, list[int]] = {}
-    for b in briefs:
-        if b["fav_total"] > 0:
-            for tag in json.loads(b["style_tags_json"]):
-                totals.setdefault(tag, []).append(b["fav_total"])
-    winning_tags = sorted(
-        ({"tag": tag, "frequency": len(favs), "avg_favorites_delta": sum(favs) / len(favs)}
-         for tag, favs in totals.items()),
-        key=lambda t: (-t["avg_favorites_delta"], -t["frequency"]),
-    )[:10]
 
     return {
         "is_cold_start": False,
@@ -849,7 +808,11 @@ def load_feedback_signal(conn, weeks: int = 4, *, use_etsy_stats: bool = True) -
         "underrepresented_categories": [
             {"category": r["category"], "published_count": r["published_count"]} for r in underrep
         ],
-        "winning_style_tags": winning_tags,
+        "winning_style_tags": [
+            {"tag": r["tag"], "frequency": r["frequency"],
+             "avg_favorites_delta": float(r["avg_favorites_delta"])}
+            for r in tag_rows
+        ],
         "recently_explored_themes": _recent_themes(conn),
         "rejection_signal": rejection_signal,
     }

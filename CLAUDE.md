@@ -10,8 +10,6 @@ One store, one role:
 
 - **`pod.db`** (SQLite) — system of record for both the analytical brain *and* human approval state. Eight tables capture the unbroken chain `research_runs → themes → etsy_probes → etsy_listings → concepts → design_briefs → lineage → listing_stats`. The `lineage` table carries `prompt_status / image_status / draft_status / publish_status` columns that drive every pipeline stage, plus the Etsy copy fields (`etsy_title`, `etsy_description`, `etsy_tags_json`).
 
-A Supabase version of the same tables is ready to replace `pod.db`: see `docs/supabase.md` before touching either schema. A schema change must go into both `migrations/` and `supabase/migrations/` until `pod.db` is retired.
-
 The Streamlit app at `scripts/approve_app.py` is the **only** human-facing UI. It reads and writes `pod.db` directly. There is no Notion integration anywhere in the codebase.
 
 GitHub Actions still drives the unattended steps on a cron schedule. `pod.db` is committed to git by every workflow that mutates it; the local app pulls/pushes through the same git repository.

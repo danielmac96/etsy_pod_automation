@@ -34,10 +34,6 @@ DB_PATH = os.environ.get("POD_DB_PATH", str(PROJECT_ROOT / "pod.db"))
 
 @st.cache_resource
 def get_conn():
-    if pod_db.is_postgres_url(DB_PATH):
-        st.error("This dashboard works with pod.db only. The Supabase database accepts "
-                 "approvals from the approval page.")
-        st.stop()
     conn = pod_db.connect(DB_PATH, check_same_thread=False)
     pod_db.run_migrations(conn)
     return conn
