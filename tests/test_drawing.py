@@ -70,7 +70,7 @@ def test_layout_problems_are_caught(body, message):
 
 @pytest.mark.parametrize("body, message", [
     (BAR + text("SAME FOCUS", 740, 150, "#c30"), "runs across the edge"),
-    (BAR + text("SAME FOCUS", 693, 155, "#fff"), "touches the edge"),
+    (BAR + text("SAME FOCUS", 697, 155, "#fff"), "touches the edge"),
     (BAR + text("est 2026", 800, 15), "inches tall"),
 ])
 def test_doubtful_layouts_get_a_warning(body, message):
