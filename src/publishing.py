@@ -84,7 +84,7 @@ def _record_failure(conn, row, product_id: str, error: str, *, permanent: bool) 
         "INSERT INTO etsy_publish_jobs(lineage_id, product_id, state, attempts, "
         "last_error, updated_at) VALUES (?, ?, 'failed', 1, ?, ?) "
         "ON CONFLICT(lineage_id) DO UPDATE SET state = 'failed', sent_at = NULL, "
-        "attempts = attempts + 1, last_error = excluded.last_error, "
+        "attempts = etsy_publish_jobs.attempts + 1, last_error = excluded.last_error, "
         "updated_at = excluded.updated_at",
         (row["lineage_id"], product_id, error, _iso(_now())))
     conn.commit()
@@ -107,7 +107,7 @@ def reset_for_retry(conn, lineage_id: str) -> bool:
 def _claim(conn, row, product_id: str) -> bool:
     """Atomically re-check approval and mark the product as sent."""
     lid = row["lineage_id"]
-    conn.execute("BEGIN IMMEDIATE")
+    db.begin_locked(conn, lid)
     try:
         db.lineage_assert_approved(conn, lid, "publish")
         fresh = conn.execute("SELECT * FROM lineage WHERE lineage_id = ?", (lid,)).fetchone()
@@ -118,7 +118,7 @@ def _claim(conn, row, product_id: str) -> bool:
             "INSERT INTO etsy_publish_jobs(lineage_id, product_id, state, sent_at, updated_at) "
             "VALUES (?, ?, 'sent', ?, ?) "
             "ON CONFLICT(lineage_id) DO UPDATE SET state = 'sent', sent_at = excluded.sent_at, "
-            "last_error = NULL, updated_at = excluded.updated_at WHERE state = 'failed'",
+            "last_error = NULL, updated_at = excluded.updated_at WHERE etsy_publish_jobs.state = 'failed'",
             (lid, product_id, now, now))
         claimed = cur.rowcount == 1
         conn.commit()

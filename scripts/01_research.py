@@ -114,7 +114,7 @@ def _log(name: str, payload) -> None:
 
 
 # ── 1. Feedback signal ────────────────────────────────────────────────────────
-print(f"[01] Loading feedback signal (db={args.db_path})…")
+print(f"[01] Loading feedback signal (db={db.describe_path(args.db_path)})…")
 signal = db.load_feedback_signal(conn, use_etsy_stats=USE_ETSY) if not args.cold_start else {
     "is_cold_start": True, "weeks_analyzed": 0, "top_winning_briefs": [],
     "underrepresented_categories": [], "winning_style_tags": [],
@@ -160,7 +160,7 @@ config = {
     "cold_start": bool(args.cold_start or signal.get("is_cold_start")),
 }
 db.create_run(conn, run_id, config, BRAND_VOICE,
-              notes=f"cli_args={vars(args)}")
+              notes=f"cli_args={vars(args) | {'db_path': db.describe_path(args.db_path)}}")
 
 # ── 3. Themes ─────────────────────────────────────────────────────────────────
 print(f"[02] Generating {args.n_themes} themes…")

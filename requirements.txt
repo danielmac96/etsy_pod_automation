@@ -9,3 +9,4 @@ streamlit>=1.32
 pytest>=8.0.0
 pillow>=10.1.0
 numpy>=1.26
+psycopg[binary]>=3.2

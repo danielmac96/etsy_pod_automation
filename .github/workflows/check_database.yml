@@ -1,0 +1,22 @@
+name: Check shop database
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements.txt
+      - name: Read the shop database with the pipeline login
+        run: |
+          [ -n "$POD_DB_PATH" ] || { echo "Add the secret POD_DATABASE_URL first."; exit 1; }
+          python scripts/test_pipeline.py state
+        env:
+          POD_DB_PATH: ${{ secrets.POD_DATABASE_URL }}
