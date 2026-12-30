@@ -22,8 +22,8 @@ DRAFT_URL = "https://printify.com/app/shop/1/products/abc123/edit"
 def db_path(tmp_path, monkeypatch) -> Path:
     path = tmp_path / "pod.db"
     monkeypatch.setenv("POD_DB_PATH", str(path))
-    monkeypatch.chdir(tmp_path)  # scripts write notify_context.json and images/ here
-    for name in ("FAL_KEY", "IMGBB_API_KEY", "PRINTIFY_API_KEY", "PRINTIFY_SHOP_ID"):
+    monkeypatch.chdir(tmp_path)  # scripts write notify_context.json here
+    for name in ("PRINTIFY_API_KEY", "PRINTIFY_SHOP_ID"):
         monkeypatch.setenv(name, "1")
     # Switches that used to skip the checks must no longer do anything.
     for name in ("AUTO_APPROVE_PROMPTS", "AUTO_APPROVE_IMAGES", "AUTO_PUBLISH"):
@@ -91,27 +91,6 @@ def test_only_approved_ideas_reach_image_generation(conn, status, allowed):
     else:
         with pytest.raises(db.ApprovalRequired):
             db.lineage_assert_approved(conn, lid, "image_gen")
-
-
-def test_script_03_pays_only_for_approved_ideas(conn, monkeypatch):
-    approved = _idea(conn, "approved", "approved idea")
-    _idea(conn, "unreviewed", "waiting idea")
-    _idea(conn, "rejected", "rejected idea")
-    paid = []
-
-    def fal_run(model, arguments):
-        paid.append(arguments["prompt"])
-        return {"images": [{"url": "https://fal/img.png"}]}
-
-    monkeypatch.setitem(sys.modules, "fal_client", SimpleNamespace(run=fal_run))
-    response = SimpleNamespace(content=b"png", raise_for_status=lambda: None,
-                               json=lambda: {"data": {"url": "https://img/new.png"}})
-    monkeypatch.setattr(requests, "get", lambda *a, **k: response)
-    monkeypatch.setattr(requests, "post", lambda *a, **k: response)
-
-    _run("03_generate_images.py")
-    assert len(paid) == 1 and "approved idea" in paid[0]
-    assert _ids(conn, "copy_gen") == [approved]
 
 
 def test_editing_an_approved_idea_sends_it_back(conn):

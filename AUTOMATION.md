@@ -9,7 +9,7 @@ responsibility (marked TODO).
 | Stage | Script | Human check before it |
 |---|---|---|
 | Market research and prompts | 01, 02 (Mon) | none |
-| Image generation (paid) | 03 (Wed) | **Check 1: Ideas** |
+| Claude's drawing to print file (free) | 03 (Wed) | **Check 1: Ideas** |
 | Title, description, tags | 04 (Wed) | none |
 | Printify product and mockups | 06 (Wed) | none |
 | Publishing to Etsy ($0.20 listing fee) | 08 (Fri) | **Check 2: Final products** |
@@ -42,10 +42,6 @@ Things that require your accounts, browsers, or one-time setup:
       Sunday/Wednesday stats syncs fail silently. Refresh tokens last 90 days:
       **re-mint quarterly** (calendar reminder recommended). Scope needed:
       `listings_r`.
-- [ ] **Add the `GEMINI_API_KEY` secret to the Wednesday image workflow's
-      scope** (already referenced in `weekly_images.yml`; the secret itself
-      exists if Monday's workflow runs — nothing to do unless you scoped
-      secrets per-environment).
 - [ ] **Check Printify → Manage My Stores → Etsy connection settings** once:
       publish defaults (listing state, shipping profile, return policy) are
       taken from there when script 08 publishes via API.

@@ -1,17 +1,14 @@
-"""Tests for the model settings, the Gemini fallback and the image arguments."""
+"""Tests for the model settings and the Gemini fallback."""
 from __future__ import annotations
 
-import io
 from types import SimpleNamespace
 
 import pytest
 from google.genai import errors
-from PIL import Image, ImageDraw
 
 from src import gemini_client
 from src.gemini_client import generate_json
-from src.models import DEFAULTS, IMAGE_MODELS, model_for
-from src.print_prep import prepare
+from src.models import DEFAULTS, model_for
 
 
 @pytest.fixture(autouse=True)
@@ -27,11 +24,10 @@ def test_each_step_has_its_own_setting(monkeypatch):
     assert model_for("prompts") == DEFAULTS["prompts"]
 
 
-@pytest.mark.parametrize("step, value", [("image", "ideogram/v9"), ("copy", "gpt-6.3-astra")])
-def test_unsupported_model_stops_before_spending(monkeypatch, step, value):
-    monkeypatch.setenv(f"MODEL_{step.upper()}", value)
+def test_unsupported_model_stops_before_spending(monkeypatch):
+    monkeypatch.setenv("MODEL_COPY", "gpt-6.3-astra")
     with pytest.raises(SystemExit, match="not supported"):
-        model_for(step)
+        model_for("copy")
 
 
 class FakeGemini:
@@ -71,26 +67,3 @@ def test_retries_an_overloaded_model_first(monkeypatch):
 def test_bad_request_is_not_hidden():
     with pytest.raises(errors.APIError):
         generate_json(FakeGemini({"gemini-4-carbon": 400}), "p", model="gemini-4-carbon")
-
-
-def test_image_background_matches_the_model():
-    prompt = "text 'REST DAY', two colors, pure white background, isolated artwork"
-    default = IMAGE_MODELS[DEFAULTS["image"]](prompt)
-    assert default["background"] == "transparent" and "white background" not in default["prompt"]
-    assert "'REST DAY'" in default["prompt"] and default["enable_prompt_expansion"] is False
-    other = IMAGE_MODELS["openai/gpt-image-2.6/sunburst/text-to-image"](prompt)
-    assert other["background"] == "opaque" and "pure white background" in other["prompt"]
-
-
-@pytest.mark.parametrize("target", [512, 1024])
-def test_prepare_keeps_a_transparent_design_and_its_white_ink(target):
-    img = Image.new("RGBA", (512, 512))
-    draw = ImageDraw.Draw(img)
-    draw.ellipse((100, 100, 400, 400), fill="black")
-    draw.ellipse((200, 200, 300, 300), fill="white")
-    raw = io.BytesIO()
-    img.save(raw, "PNG")
-    out = Image.open(io.BytesIO(prepare(raw.getvalue(), target)))
-    mid = target // 2
-    assert out.size == (target, target)
-    assert out.getpixel((5, 5))[3] == 0 and out.getpixel((mid, mid)) == (255, 255, 255, 255)

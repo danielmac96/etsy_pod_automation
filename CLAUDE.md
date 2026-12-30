@@ -1,6 +1,6 @@
 # CLAUDE.md — Etsy POD Automation
 
-Self-iterating weekly pipeline for an Etsy print-on-demand shop selling gym + corporate-culture graphic tees. Everything runs on the owner's computer (see `docs/local_shop.md`); the human-in-the-loop work happens in a **local Streamlit browser app** (`scripts/approve_app.py`). Two human checks, both per item in the dashboard: **ideas** before any paid image generation, and **final products** before anything is published to Etsy. No setting skips either check. Rejections and recent themes feed back into Monday's theme generation. Etsy listings, views and favorites do not, unless `RESEARCH_USE_ETSY=1` (Etsy's Terms of Use, section 6(E), bar using its data to prompt an AI without permission).
+Self-iterating weekly pipeline for an Etsy print-on-demand shop selling gym + corporate-culture graphic tees. Everything runs on the owner's computer (see `docs/local_shop.md`); the human-in-the-loop work happens in a **local Streamlit browser app** (`scripts/approve_app.py`). Two human checks, both per item in the dashboard: **ideas** before Claude draws them, and **final products** before anything is published to Etsy. No setting skips either check. Rejections and recent themes feed back into Monday's theme generation. Etsy listings, views and favorites do not, unless `RESEARCH_USE_ETSY=1` (Etsy's Terms of Use, section 6(E), bar using its data to prompt an AI without permission).
 
 ---
 
@@ -21,7 +21,7 @@ Open the database with `db.connect(db.shop_path())`. Claude's scheduled tasks su
 ```
 MON  01_research.py → 02_generate_prompts.py → 05_notify.py
      [CHECK 1: approve or reject each idea in the dashboard]
-WED  03_generate_images.py → 04_generate_copy.py → 06_printify_upload.py → 05_notify.py
+WED  Claude draws the approved ideas → 03_print_files.py → 04_generate_copy.py → 06_printify_upload.py → 05_notify.py
      [CHECK 2: approve or reject each finished product in the dashboard]
 FRI  08_publish_etsy.py → 05_notify.py  (approved products only)
 SUN  07_track_stats.py  (auto-detects Etsy URLs by title, then syncs stats)
@@ -46,14 +46,13 @@ Reads `design_briefs.json`, calls Gemini for 5 prompts × 5 categories, and inse
 - **Writes:** new `lineage` rows, `prompts.json` (audit log), `notify_context.json`
 - **APIs:** Gemini AI
 
-### `03_generate_images.py`
-Generates images for every prompt the user approved.
-- **Reads:** `pod.db` rows where `prompt_status='approved' AND image_url IS NULL` (via `lineage_pending_for_stage('image_gen')`)
-- **Writes:** `images/*.png` locally, uploads to ImgBB, UPDATEs `lineage.image_url` + `image_status='unreviewed'`, `images/results.json`, `notify_context.json`
-- **APIs:** FAL.ai (`MODEL_IMAGE`), Gemini (`MODEL_VISION`), ImgBB
+### `03_print_files.py`
+Turns Claude's saved SVG drawings (`designs` table) into print files, locally and for free. The logic is in `src/drawing.py`: `review()` runs the layout checks, `print_file()` renders with resvg in a separate process with a time limit. SVGs are untrusted, so only an allowed list of elements is accepted. Only fonts in `fonts/` (all SIL OFL) are used, never installed ones.
+- **Reads:** `db.drawings_waiting(conn)`: approved ideas with a drawing and no `image_url`
+- **Writes:** `data/designs/*.png`, `lineage.image_url` (as `designs/<name>.png`, relative to the database folder; use `print_prep.load_design` or `design_location`), `notify_context.json`. A drawing that fails is deleted, so the idea needs a new one.
 
 ### `04_generate_copy.py`
-Generates Etsy product copy (title ≤140 chars, 3-4 sentence description, 13 tags ≤20 chars each) for every generated image that was not rejected. Uses the shared `gemini_client.generate_json` (JSON mode + model fallback chain).
+Generates Etsy product copy (title ≤140 chars, 3-4 sentence description, 13 tags ≤20 chars each) for every design that was not rejected. Uses the shared `gemini_client.generate_json` (JSON mode + model fallback chain).
 - **Reads:** `pod.db` rows with an image and no copy (via `lineage_pending_for_stage('copy_gen')`)
 - **Writes:** UPDATEs `lineage.etsy_title / etsy_description / etsy_tags_json`, `notify_context.json`
 - **APIs:** Gemini AI
@@ -87,11 +86,11 @@ Two passes against `pod.db`:
 - **APIs:** Etsy v3
 
 ### Print files and shirt colors (`src/print_prep.py`)
-`03` removes the background and enlarges each design to 4096 px before uploading it. This runs locally and is free. If the background is not plain and light, the original is uploaded and the transparency check blocks it. `06` offers each product only on the colors in `POD_VARIANT_COLORS` where the design can be seen, so black lettering is not sold on black shirts.
+Saves and loads print files. `06` offers each product only on the colors in `POD_VARIANT_COLORS` where the design can be seen and, for Claude's drawings, all text can be read. Black lettering is not sold on black shirts.
 
 ### `09_quality_checks.py` — policy and quality checks
 Runs after 06 and before the final human check, on every unpublished product whose checks are missing, out of date, or could not run (`--recheck` for all). Logic is in `src/quality/`: `checks.py` (pure rules), `terms.py` (blocked and ambiguous brand names), `service.py` (runs and stores), `panel.py` (Streamlit view).
-- **Checks:** AI and production partner disclosure, title and tag limits, brand names and slogans, image text against the slogan, resolution, transparency, and shirt colors. They read `pod.db`, which is what gets published.
+- **Checks:** AI and production partner disclosure, title and tag limits, brand names and slogans, image text against the slogan, layout, resolution, transparency, and shirt colors. They read `pod.db`, which is what gets published.
 - **Severities:** `warn` never blocks. `fail` and `error` (a check could not run) block.
 - **Gate:** call `src.quality.publish_blockers(conn, lineage_id)` right before publishing. A non-empty list means do not publish. A product that changed since its check is blocked.
 - **Reads:** `pod.db`, `GEMINI_API_KEY`, `ETSY_PRODUCTION_PARTNER_CONFIRMED`, `POD_PRINT_WIDTH_IN`, `POD_PRINT_SCALE`, `POD_VARIANT_COLORS`
@@ -156,7 +155,7 @@ python scripts/test_pipeline.py lineage <brief_id>
 ```bash
 python scripts/test_pipeline.py validate 01   # env vars only
 python scripts/test_pipeline.py validate 02   # design_briefs.json + env vars
-python scripts/test_pipeline.py validate 03   # pod.db rows ready + env vars
+python scripts/test_pipeline.py validate 03   # drawings waiting
 python scripts/test_pipeline.py validate 04   # pod.db rows ready + env vars
 python scripts/test_pipeline.py validate 06   # pod.db rows ready + env vars
 python scripts/test_pipeline.py validate 07   # pod.db rows ready + env vars
@@ -179,7 +178,7 @@ pytest tests/                                  # test_two_checks.py covers both 
 python scripts/01_research.py                  # ideas from the shop's niches
 python scripts/01_research.py --cold-start     # ignore stats, all-explore generation
 python scripts/02_generate_prompts.py
-python scripts/03_generate_images.py
+python scripts/03_print_files.py
 python scripts/04_generate_copy.py
 python scripts/06_printify_upload.py
 python scripts/07_track_stats.py
@@ -196,10 +195,8 @@ streamlit run scripts/approve_app.py           # the human approval UI
 
 | Variable | Required By | Purpose |
 |---|---|---|
-| `GEMINI_API_KEY` | 01, 02, 03, 04, 09 | Google Gemini AI. The default model needs billing on the Google project |
-| `MODEL_RESEARCH`, `MODEL_PROMPTS`, `MODEL_COPY`, `MODEL_VISION`, `MODEL_IMAGE` | 01, 02, 04, 03 + 09, 03 (optional) | Model for each step. Defaults and supported image models are in `src/models.py` |
-| `FAL_KEY` | 03 | FAL.ai (image generation) |
-| `IMGBB_API_KEY` | 03 | ImgBB image hosting |
+| `GEMINI_API_KEY` | 01, 02, 04, and 09 for designs without a drawing | Google Gemini AI. The default model needs billing on the Google project |
+| `MODEL_RESEARCH`, `MODEL_PROMPTS`, `MODEL_COPY`, `MODEL_VISION` | 01, 02, 04, 09 (optional) | Model for each step. Defaults are in `src/models.py` |
 | `GMAIL_USER` | 05 | Gmail send address |
 | `GMAIL_APP_PASSWORD` | 05 | Gmail app password |
 | `LOCAL_APP_URL` | 05 (optional) | Override the deep-link in emails (default `http://localhost:8501`) |
@@ -235,7 +232,7 @@ Nine tables, one analytical brain. `schema_migrations` is bootstrapped in code; 
 - `design_briefs` — final ranked briefs; mirrors `design_briefs.json` row-for-row
 - `lineage` — one row per design candidate; carries `lineage_id` (synthetic UUID, primary key), `brief_id`, `prompt_text / image_url / printify_draft_url / etsy_listing_url`, the four status columns, the Etsy copy fields, and the price, cost and mockups shown at check 2. **System of record for human approval state.**
 - `listing_stats` — append-only stats snapshots; `views_delta` / `favorites_delta` computed against the previous snapshot for the same `lineage_id`
-- `designs` — SVG drawings by Claude for approved ideas, waiting to become print files
+- `designs` — SVG drawings by Claude for approved ideas; the source of each print file
 - `product_checks` — latest policy and quality results per product, with a hash of the content that was checked
 
 Migration `0002_local_approval.sql` renamed the historical `notion_page_id` column to `lineage_id`, added the three status columns + Etsy copy fields, added indexes, and backfilled historical rows so the feedback signal keeps working. `0004_publish_automation.sql` added `publish_status`. `0006_two_checks.sql` added `price_cents`, `cost_cents` and `mockup_urls_json`.

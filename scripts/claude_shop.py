@@ -7,7 +7,9 @@
 
 ideas.json is a list of objects with headline, theme, category, visual_concept,
 target_buyer, why_different and design_prompt. copy.json has title, description
-and tags. The answer is printed as JSON. A refused submission exits with 1.
+and tags. "work" also gives the drawing rules and fonts. "design" checks the layout and
+answers with warnings and a preview image to look at; submit again to replace it.
+The answer is printed as JSON. A refused submission exits with 1.
 """
 from __future__ import annotations
 
@@ -27,8 +29,7 @@ def run(conn, command: str, args: list[str]):
         return claude_work.work(conn)
     text = Path(args[-1]).read_text(encoding="utf-8")
     if command == "design":
-        claude_work.submit_design(conn, args[0], text)
-        return {"saved": args[0]}
+        return claude_work.submit_design(conn, args[0], text)
     data = json.loads(text)
     if command == "ideas":
         return claude_work.submit_ideas(conn, data)

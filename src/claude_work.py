@@ -9,7 +9,8 @@ import json
 import re
 import uuid
 
-from src import db
+from src import db, drawing, print_prep
+from src.quality import checks
 
 IDEA_FIELDS = {  # field: most characters allowed
     "headline": 120, "theme": 120, "category": 60, "visual_concept": 1000,
@@ -69,8 +70,9 @@ def work(conn) -> dict:
     past = conn.execute("SELECT * FROM lineage ORDER BY created_at DESC LIMIT 200").fetchall()
     return {
         "ideas_waiting_for_review": len(db.lineage_pending_for_stage(conn, "prompt_review")),
+        "drawing_rules": drawing.rules(),
         "needs_design": [item(r) for r in _needs_design(conn)],
-        "needs_copy": [{**item(r), "image_url": r["image_url"]}
+        "needs_copy": [{**item(r), "image_url": print_prep.design_location(r["image_url"])}
                        for r in db.lineage_pending_for_stage(conn, "copy_gen")],
         "past_ideas": [{**item(r), "decision": _decision(r)} for r in past],
     }
@@ -127,15 +129,38 @@ def submit_ideas(conn, ideas) -> dict:
     return {"created": created, "skipped": [i["headline"] for i in skipped]}
 
 
-def submit_design(conn, lineage_id: str, svg: str) -> None:
-    """Save the drawing for an approved idea. It can be replaced until the print
-    file exists."""
+def check_drawing(row, svg: str) -> drawing.Review:
+    """The layout review, plus: do the words match the approved slogan?"""
+    found = drawing.review(svg)
+    expected = checks.expected_text(row["prompt_text"], row["brief_headline"])
+    for f in checks.check_image_text(expected, found.text):
+        if f.severity == checks.FAIL:
+            found.problems.append(f.message)
+        elif f.severity == checks.WARN:
+            found.warnings.append(f.message)
+    return found
+
+
+def submit_design(conn, lineage_id: str, svg: str) -> dict:
+    """Save the drawing for an approved idea, if its layout has no problems. It can
+    be replaced until the print file exists. The preview is made either way."""
     if len(svg.encode("utf-8")) > MAX_SVG_BYTES:
         raise Refused("the SVG is over 2 MB")
     if not _WHOLE_SVG.fullmatch(svg):
         raise Refused("send one complete SVG")
     if _UNSAFE_SVG.search(svg):
         raise Refused("the SVG may not contain scripts or outside links")
+    row = db.lineage_get(conn, lineage_id)
+    if row is None or lineage_id not in {
+            r["lineage_id"] for r in db.lineage_pending_for_stage(conn, "image_gen")}:
+        raise Refused("this idea is not waiting for a design")
+    try:
+        found = check_drawing(row, svg)
+    except drawing.BadDrawing as e:
+        raise Refused(str(e)) from None
+    preview = str(print_prep.save_preview(lineage_id, found.preview))
+    if found.problems:
+        raise Refused(" ".join([*found.problems, *found.warnings, f"Preview: {preview}"]))
     # One statement, so an approval withdrawn meanwhile still counts.
     saved = conn.execute(
         "INSERT INTO designs(lineage_id, svg, submitted_at) SELECT lineage_id, ?, ? FROM lineage "
@@ -146,6 +171,7 @@ def submit_design(conn, lineage_id: str, svg: str) -> None:
     conn.commit()
     if not saved:
         raise Refused("this idea is not waiting for a design")
+    return {"saved": lineage_id, "warnings": found.warnings, "preview": preview}
 
 
 def submit_copy(conn, lineage_id: str, title, description, tags) -> None:
