@@ -63,16 +63,32 @@ def build_concept_prompt(
     mining: dict,
     listing_sample: list[dict],
 ) -> str:
+    """With no listings the prompt asks for ideas from the theme alone."""
+    if listing_sample:
+        basis = ("The theme has been mined from Etsy; use the data + competitor "
+                 "sample to propose")
+        landscape = (
+            f"MINED LANDSCAPE: {json.dumps(mining)}\n\n"
+            f"COMPETITOR SAMPLE (top by favorites): {json.dumps(listing_sample)}\n\n"
+        )
+        difference = "how this beats the competitor sample"
+        evidence = (
+            "\n  - evidence_listing_ids: ids from the COMPETITOR SAMPLE above that "
+            "inform this concept (use ONLY ids that appear in the sample)"
+        )
+    else:
+        basis = ("There is no market data, so make no claims about demand or "
+                 "competitors. From the theme alone, propose")
+        landscape = evidence = ""
+        difference = "what sets this apart from the obvious joke on this theme"
     return (
-        f"You are designing graphic-tee CONCEPTS for the theme below. The "
-        f"theme has been mined from Etsy; use the data + competitor sample "
-        f"to propose {CONCEPTS_PER_THEME} differentiated concepts.\n\n"
+        f"You are designing graphic-tee CONCEPTS for the theme below. {basis} "
+        f"{CONCEPTS_PER_THEME} differentiated concepts.\n\n"
         f"THEME: {theme.theme_name}\n"
         f"CATEGORY: {theme.category}\n"
         f"TENSION: {theme.cultural_tension}\n"
         f"DESCRIPTION: {theme.description}\n\n"
-        f"MINED LANDSCAPE: {json.dumps(mining)}\n\n"
-        f"COMPETITOR SAMPLE (top by favorites): {json.dumps(listing_sample)}\n\n"
+        f"{landscape}"
         f"For each concept produce:\n"
         f"  - concept_name: 3-7 words\n"
         f"  - headline_text: the EXACT text that would appear on the tee. "
@@ -81,9 +97,8 @@ def build_concept_prompt(
         f"  - style_tags: 4-8 lowercase tags (e.g. 'bold typography', 'retro')\n"
         f"  - color_palette_hint: short phrase\n"
         f"  - target_buyer: who buys this\n"
-        f"  - differentiation_note: how this beats the competitor sample\n"
-        f"  - evidence_listing_ids: ids from the COMPETITOR SAMPLE above that "
-        f"    inform this concept (use ONLY ids that appear in the sample)"
+        f"  - differentiation_note: {difference}"
+        f"{evidence}"
     )
 
 

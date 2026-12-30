@@ -693,15 +693,31 @@ def load_rejection_signal(conn, weeks: int = 4) -> dict:
     }
 
 
-def load_feedback_signal(conn, weeks: int = 4) -> dict:
+def _recent_themes(conn) -> list[dict]:
+    rows = conn.execute(
+        """
+        SELECT DISTINCT theme_name, cultural_tension, run_id
+        FROM themes
+        WHERE created_at >= datetime('now', '-56 days')
+        ORDER BY created_at DESC
+        """
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def load_feedback_signal(conn, weeks: int = 4, *, use_etsy_stats: bool = True) -> dict:
     """Return the feedback dict consumed by themes.generate_themes.
+
+    With use_etsy_stats=False it holds only the shop's own history: rejections
+    and recent themes, with nothing that came from Etsy views or favorites.
 
     Cold-start sentinel when listing_stats is empty. Rejection data is
     included in both branches — approval-gate rejections exist long before
     the first published listing produces stats.
     """
     rejection_signal = load_rejection_signal(conn, weeks=weeks)
-    has_stats = conn.execute("SELECT 1 FROM listing_stats LIMIT 1").fetchone()
+    has_stats = use_etsy_stats and conn.execute(
+        "SELECT 1 FROM listing_stats LIMIT 1").fetchone()
     if not has_stats:
         return {
             "is_cold_start": True,
@@ -709,7 +725,7 @@ def load_feedback_signal(conn, weeks: int = 4) -> dict:
             "top_winning_briefs": [],
             "underrepresented_categories": [],
             "winning_style_tags": [],
-            "recently_explored_themes": [],
+            "recently_explored_themes": _recent_themes(conn),
             "rejection_signal": rejection_signal,
         }
 
@@ -785,15 +801,6 @@ def load_feedback_signal(conn, weeks: int = 4) -> dict:
         """
     ).fetchall()
 
-    recent_themes = conn.execute(
-        """
-        SELECT DISTINCT theme_name, cultural_tension, run_id
-        FROM themes
-        WHERE created_at >= datetime('now', '-56 days')
-        ORDER BY created_at DESC
-        """
-    ).fetchall()
-
     return {
         "is_cold_start": False,
         "weeks_analyzed": weeks,
@@ -806,10 +813,6 @@ def load_feedback_signal(conn, weeks: int = 4) -> dict:
              "avg_favorites_delta": float(r["avg_favorites_delta"])}
             for r in tag_rows
         ],
-        "recently_explored_themes": [
-            {"theme_name": r["theme_name"], "cultural_tension": r["cultural_tension"],
-             "run_id": r["run_id"]}
-            for r in recent_themes
-        ],
+        "recently_explored_themes": _recent_themes(conn),
         "rejection_signal": rejection_signal,
     }

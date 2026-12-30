@@ -1,6 +1,6 @@
 # Etsy POD Automation
 
-Self-iterating weekly pipeline for an Etsy print-on-demand graphic-tee shop. Generates design themes, validates them against live Etsy data, drafts product copy, uploads to Printify, and feeds last week's `favorites_delta` back into next Monday's theme generation.
+Self-iterating weekly pipeline for an Etsy print-on-demand graphic-tee shop. Generates design themes from the shop's niches, drafts product copy, uploads to Printify, and steers next Monday's themes away from what you rejected. Etsy data is kept out of idea generation unless `RESEARCH_USE_ETSY=1`, because Etsy's terms require permission for that use.
 
 **Two human checks, both in the dashboard:**
 
@@ -69,9 +69,9 @@ After the first weekly cycle, `01_research.py` (no `--cold-start`) loads `listin
 
 Each workflow commits `pod.db` after running, so state stays in sync with the local app. API keys live in **Settings → Secrets and variables → Actions**.
 
-## Etsy MCP (richer market research — set `ETSY_USE_MCP=1`)
+## Etsy MCP (optional; needs `RESEARCH_USE_ETSY=1` and `ETSY_USE_MCP=1`)
 
-The `.mcp.json` configures a local Etsy MCP server (`mcp/etsy-mcp-server`) exposing `search_listings`, `get_trending_listings`, `get_shop` / `get_shop_listings`, `get_listing`, and `search_shops`. When `ETSY_USE_MCP=1`, `01_research.py` enriches theme generation with current Etsy trending tags. The REST `EtsyClient` is the default fallback (used by GitHub Actions, which have no local MCP server).
+The `.mcp.json` configures a local Etsy MCP server (`mcp/etsy-mcp-server`) exposing `search_listings`, `get_trending_listings`, `get_shop` / `get_shop_listings`, `get_listing`, and `search_shops`. When both are set, `01_research.py` enriches theme generation with current Etsy trending tags. The REST `EtsyClient` is the default fallback (used by GitHub Actions, which have no local MCP server).
 
 ## Tests
 

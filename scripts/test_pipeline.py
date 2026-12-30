@@ -27,6 +27,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.config import research_uses_etsy  # noqa: E402
+
 load_dotenv()
 
 DB_PATH_DEFAULT = str(PROJECT_ROOT / "pod.db")
@@ -192,8 +194,11 @@ def validate_step(step: str):
         ok("No file inputs required — generates from hardcoded seed themes")
         blank()
         _env_check("GEMINI_API_KEY")
-        _env_check("ETSY_API_KEY", required=False)
-        _env_check("ETSY_SHARED_SECRET", required=False)
+        if research_uses_etsy():
+            _env_check("ETSY_API_KEY")
+            _env_check("ETSY_SHARED_SECRET")
+        else:
+            ok("Etsy data is off (RESEARCH_USE_ETSY), so no Etsy keys are needed")
         return
 
     if step == "02":
@@ -288,6 +293,10 @@ Return ONLY a JSON array of 5 theme name strings."""
     ok(f"Gemini returned {len(themes)} sample themes")
     for t in themes:
         info(f"  [theme]  {t}")
+
+    if not research_uses_etsy():
+        info("Etsy data is off (RESEARCH_USE_ETSY) — no listing preview")
+        return
 
     etsy_key = os.environ.get("ETSY_API_KEY", "")
     if not etsy_key:

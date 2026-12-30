@@ -117,10 +117,11 @@ def test_failed_search_is_not_stored_as_an_empty_one(conn):
     assert errors == ["RuntimeError: Etsy is down", None]
 
 
-def test_research_without_etsy_key_fails_before_calling_gemini(tmp_path):
+def test_etsy_research_without_key_fails_before_calling_gemini(tmp_path):
     p = subprocess.run([sys.executable, ROOT / "scripts" / "01_research.py",
                         "--db-path", str(tmp_path / "x.db")],
-                       cwd=tmp_path, capture_output=True, text=True, env=os.environ.copy())
+                       cwd=tmp_path, capture_output=True, text=True,
+                       env={**os.environ, "RESEARCH_USE_ETSY": "1"})
     assert p.returncode == 1
     assert "ETSY_API_KEY is not set" in p.stderr
 

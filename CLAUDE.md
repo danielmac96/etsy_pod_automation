@@ -1,6 +1,6 @@
 # CLAUDE.md — Etsy POD Automation
 
-Self-iterating weekly pipeline for an Etsy print-on-demand shop selling gym + corporate-culture graphic tees. Scheduled jobs run Mon→Sun via GitHub Actions; the human-in-the-loop work happens in a **local Streamlit browser app** (`scripts/approve_app.py`). Two human checks, both per item in the dashboard: **ideas** before any paid image generation, and **final products** before anything is published to Etsy. No setting skips either check. Last week's published-listing performance feeds back into Monday's theme generation, so each cycle biases toward what worked.
+Self-iterating weekly pipeline for an Etsy print-on-demand shop selling gym + corporate-culture graphic tees. Scheduled jobs run Mon→Sun via GitHub Actions; the human-in-the-loop work happens in a **local Streamlit browser app** (`scripts/approve_app.py`). Two human checks, both per item in the dashboard: **ideas** before any paid image generation, and **final products** before anything is published to Etsy. No setting skips either check. Rejections and recent themes feed back into Monday's theme generation. Etsy listings, views and favorites do not, unless `RESEARCH_USE_ETSY=1` (Etsy's Terms of Use, section 6(E), bar using its data to prompt an AI without permission).
 
 ---
 
@@ -35,13 +35,13 @@ Sidebar exposes "Pull latest pod.db" and "Push approvals" buttons that wrap `git
 ## Scripts
 
 ### `01_research.py` — themes → probes → mining → concepts → briefs
-Six-stage Gemini + Etsy orchestrator. Reads the feedback signal from `pod.db` (cold-start sentinel on first run), generates `N_THEMES` themes split 40/40/20 across exploit/explore/underrepresented, fires Etsy probes on dual `sort_on` modes, mines saturation/volume/freshness/HHI/POD-feasibility per theme, extracts differentiated concepts, then ranks across themes into the final brief list.
-- **Reads:** `pod.db` (`load_feedback_signal`), `GEMINI_API_KEY`, `ETSY_API_KEY`
+By default: themes → concepts → briefs from the brand voice, recent themes and rejections, with no Etsy calls; briefs carry `unknown` for demand and competition. With `RESEARCH_USE_ETSY=1` it is a six-stage Gemini + Etsy orchestrator. Reads the feedback signal from `pod.db` (cold-start sentinel on first run), generates `N_THEMES` themes split 40/40/20 across exploit/explore/underrepresented, fires Etsy probes on dual `sort_on` modes, mines saturation/volume/freshness/HHI/POD-feasibility per theme, extracts differentiated concepts, then ranks across themes into the final brief list.
+- **Reads:** `pod.db` (`load_feedback_signal`), `GEMINI_API_KEY`; `ETSY_API_KEY` and `ETSY_SHARED_SECRET` only with `RESEARCH_USE_ETSY=1` (`weekly.yml` does not pass them)
 - **Writes:** `design_briefs.json`, `runs/<run_id>/{design_briefs.json, research_summary.md, raw/}`, rows into `research_runs / themes / etsy_probes / etsy_listings / concepts / design_briefs`
 - **CLI:** `--dry-run`, `--cold-start`, `--seed`, `--n-themes`, `--listings-per-probe`, `--final-count`, `--db-path`
 
 ### `02_generate_prompts.py`
-Reads `design_briefs.json`, calls Gemini for 5 prompts × 5 categories, and inserts one `lineage` row per prompt via `db.lineage_create()` (`prompt_status='unreviewed'`). The "top performers" priming context is queried from `pod.db` listing_stats deltas.
+Reads `design_briefs.json`, calls Gemini for 5 prompts × 5 categories, and inserts one `lineage` row per prompt via `db.lineage_create()` (`prompt_status='unreviewed'`). The "top performers" priming context (`pod.db` listing_stats deltas) is used only with `RESEARCH_USE_ETSY=1`.
 - **Reads:** `design_briefs.json`, `pod.db`, `GEMINI_API_KEY`
 - **Writes:** new `lineage` rows, `prompts.json` (audit log), `notify_context.json`
 - **APIs:** Gemini AI
@@ -176,7 +176,7 @@ pytest tests/                                  # test_two_checks.py covers both 
 
 ### Run a step manually
 ```bash
-python scripts/01_research.py                  # warm-start (uses listing_stats deltas)
+python scripts/01_research.py                  # ideas from the shop's niches
 python scripts/01_research.py --cold-start     # ignore stats, all-explore generation
 python scripts/02_generate_prompts.py
 python scripts/03_generate_images.py
@@ -188,7 +188,7 @@ streamlit run scripts/approve_app.py           # the human approval UI
 
 ### Cold-start vs. warm-start
 - **Cold start** — `listing_stats` is empty (or `--cold-start` is passed). All themes go to EXPLORE; no `seeded_from`.
-- **Warm start** — populated stats. Themes split 40/40/20: EXPLOIT (riffs on top winning briefs), EXPLORE (novel cultural tensions, deduped against last 8 weeks via TF-IDF cosine ≥0.85), UNDERREPRESENTED (categories with low publish count).
+- **Warm start** — populated stats and `RESEARCH_USE_ETSY=1`. Themes split 40/40/20: EXPLOIT (riffs on top winning briefs), EXPLORE (novel cultural tensions, deduped against last 8 weeks via TF-IDF cosine ≥0.85), UNDERREPRESENTED (categories with low publish count).
 
 ---
 
@@ -205,8 +205,9 @@ streamlit run scripts/approve_app.py           # the human approval UI
 | `LOCAL_APP_URL` | 05 (optional) | Override the deep-link in emails (default `http://localhost:8501`) |
 | `PRINTIFY_API_KEY` | 06, 08 | Printify API |
 | `PRINTIFY_SHOP_ID` | 06, 08 | Printify shop ID |
-| `ETSY_API_KEY` | 01, 07 | Etsy keystring (`x-api-key`) |
-| `ETSY_SHARED_SECRET` | 01, 07 | Etsy shared secret; sent with the keystring as `keystring:secret`, required by Etsy since 2026-02-09 |
+| `RESEARCH_USE_ETSY` | 01, 02 (optional) | `1` lets idea generation use Etsy listings, views and favorites. Off by default; needs Etsy's permission |
+| `ETSY_API_KEY` | 07 (01 with `RESEARCH_USE_ETSY=1`) | Etsy keystring (`x-api-key`) |
+| `ETSY_SHARED_SECRET` | 07 (01 with `RESEARCH_USE_ETSY=1`) | Etsy shared secret; sent with the keystring as `keystring:secret`, required by Etsy since 2026-02-09 |
 | `ETSY_REFRESH_TOKEN` | 07 | Etsy OAuth refresh token (90 days); exchanged for an access token on every run |
 | `ETSY_ACCESS_TOKEN` | 07 | Etsy OAuth2 bearer token (scope `listings_r`) |
 | `ETSY_SHOP_ID` | 07 (optional) | Numeric Etsy shop ID — required for the auto-detect step that eliminates the Thursday URL paste |

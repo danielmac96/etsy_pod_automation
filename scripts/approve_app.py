@@ -123,13 +123,17 @@ def _idea_card(r) -> None:
                 ("Theme", research["theme_name"]),
                 ("Buyer", research["target_buyer"]),
                 ("Why it is different", research["differentiation_note"]),
-                ("Etsy demand", research["volume_signal"]),
-                ("Etsy competition", research["saturation"]),
             ]
+            has_market_data = research["volume_signal"] not in (None, "", "unknown")
+            if has_market_data:
+                facts += [("Etsy demand", research["volume_signal"]),
+                          ("Etsy competition", research["saturation"])]
             if research["price_p25_usd"] and research["price_p75_usd"]:
                 facts.append(("Typical price", f"${research['price_p25_usd']:.2f} to "
                                                f"${research['price_p75_usd']:.2f}"))
             st.markdown("  \n".join(f"**{k}:** {v}" for k, v in facts if v))
+            if not has_market_data:
+                st.caption("No market data was used, so judge the demand yourself.")
         else:
             st.caption("No market research is linked to this idea.")
 
