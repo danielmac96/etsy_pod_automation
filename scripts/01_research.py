@@ -81,7 +81,7 @@ parser.add_argument("--seed", type=int, default=None)
 parser.add_argument("--n-themes", type=int, default=N_THEMES)
 parser.add_argument("--listings-per-probe", type=int, default=LISTINGS_PER_PROBE_DEFAULT)
 parser.add_argument("--final-count", type=int, default=FINAL_BRIEF_COUNT)
-parser.add_argument("--db-path", type=str, default="pod.db")
+parser.add_argument("--db-path", type=str, default=str(db.shop_path()))
 args = parser.parse_args()
 
 if args.seed is not None:

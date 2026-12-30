@@ -44,7 +44,7 @@ def main(argv: list[str] | None = None) -> None:
 
     load_dotenv()
     client = printify.Client(os.environ["PRINTIFY_API_KEY"], os.environ["PRINTIFY_SHOP_ID"])
-    conn = db.connect(os.environ.get("POD_DB_PATH", "pod.db"))
+    conn = db.connect(db.shop_path())
     try:
         db.run_migrations(conn)
         if args.retry and not publishing.reset_for_retry(conn, args.retry):
@@ -61,7 +61,7 @@ def main(argv: list[str] | None = None) -> None:
             json.dump({"count": len(result.live), "stage": "published", "detail": detail,
                        "items": result.live}, f)
     # Exit 0 even with problems, so the workflow still sends the email and
-    # commits pod.db. The email carries the problems.
+    # saves its results. The email carries the problems.
 
 
 if __name__ == "__main__":

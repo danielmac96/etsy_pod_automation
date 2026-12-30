@@ -9,7 +9,6 @@ Usage: python scripts/09_quality_checks.py [--recheck]
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from pathlib import Path
 
@@ -28,7 +27,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     load_dotenv()
 
-    conn = db.connect(os.environ.get("POD_DB_PATH", "pod.db"))
+    conn = db.connect(db.shop_path())
     db.run_migrations(conn)
     todo = quality.products_to_check(conn, recheck=args.recheck)
     blocked = 0
@@ -41,7 +40,7 @@ def main(argv: list[str] | None = None) -> None:
             if f.severity in BLOCKING or f.severity == WARN:
                 print(f"  [{f.severity}] {f.message}")
     conn.close()
-    # Exit 0 even with failures: they belong in the app, and pod.db must be committed.
+    # Exit 0 even with failures: they belong in the app, and must not stop the next step.
     print(f"\nDone. {len(todo)} checked, {blocked} blocked.")
 
 

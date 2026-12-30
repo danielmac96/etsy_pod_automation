@@ -1,6 +1,7 @@
 """SQLite persistence for the self-iterating Etsy POD pipeline.
 
-pod.db is the system of record: it holds the analytical brain (themes,
+The shop's database is a file on the owner's computer, data/shop.db, which is never
+sent to GitHub. It is the system of record: it holds the analytical brain (themes,
 probes, listings, concepts, briefs, stats) and the human-approval state
 (lineage.prompt_status for ideas, lineage.publish_status for
 finished products). The Streamlit
@@ -14,14 +15,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "migrations"
+ROOT = Path(__file__).resolve().parent.parent
+MIGRATIONS_DIR = ROOT / "migrations"
+BACKUPS_KEPT = 30
 
 
 def _now() -> str:
@@ -29,6 +33,52 @@ def _now() -> str:
 
 
 # ── connection ────────────────────────────────────────────────────────────────
+
+def _copy_database(source: Path, target: Path) -> None:
+    """Copy a database that may be in use. The target appears only when complete."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = target.with_name(f"{target.name}.{uuid.uuid4().hex[:8]}.part")
+    src = sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True)
+    dst = sqlite3.connect(part)
+    try:
+        src.backup(dst)
+        # Leave WAL mode, so the copy is one complete file.
+        dst.execute("PRAGMA journal_mode = DELETE")
+    finally:
+        src.close()
+        dst.close()
+    try:
+        # Unlike a rename, a hard link never replaces a file made in the meantime.
+        os.link(part, target)
+    except FileExistsError:
+        pass
+    finally:
+        part.unlink()
+
+
+def shop_path(root: Path = ROOT) -> Path:
+    """The shop's database: POD_DB_PATH, or data/shop.db.
+
+    The first use of data/shop.db starts it from pod.db, the last copy kept in git.
+    The first use each day saves a copy in data/backups.
+    """
+    if os.environ.get("POD_DB_PATH"):
+        return Path(os.environ["POD_DB_PATH"])
+    shop = root / "data" / "shop.db"
+    backups = shop.parent / "backups"
+    if not shop.exists():
+        if any(backups.glob("shop-*.db")):
+            # Starting again from pod.db would silently lose everything since.
+            raise RuntimeError(f"{shop} is missing. Copy the newest file from {backups} "
+                               "to that name to restore it.")
+        _copy_database(root / "pod.db", shop)
+    today = backups / f"shop-{date.today().isoformat()}.db"
+    if not today.exists():
+        _copy_database(shop, today)
+        for old in sorted(backups.glob("shop-*.db"))[:-BACKUPS_KEPT]:
+            old.unlink()
+    return shop
+
 
 def connect(path: str | Path = "pod.db", *, check_same_thread: bool = True) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path), check_same_thread=check_same_thread)
@@ -357,6 +407,7 @@ def lineage_upsert(conn, lineage_id: str, **fields: Any) -> None:
 
         if changed("prompt_text") and not existing["image_url"]:
             valid["generated_image_url"] = None  # made from the old prompt
+            conn.execute("DELETE FROM designs WHERE lineage_id = ?", (lineage_id,))
             if existing["prompt_status"] == "approved":
                 valid["prompt_status"] = "unreviewed"
         if (existing["publish_status"] == "approved"

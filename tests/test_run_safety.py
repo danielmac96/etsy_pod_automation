@@ -275,33 +275,3 @@ def test_quality_screen(conn, images, monkeypatch, score, status):
     monkeypatch.setattr(images, "generate_json", lambda *a, **k: {"score": score, "issues": ["x"]})
     images.main()
     assert (row(conn, lid)["image_status"], row(conn, lid)["ai_score"]) == (status, score)
-
-
-# ── workflow state saving ─────────────────────────────────────────────────────
-
-def test_save_state_pushes_rows_still_in_the_wal(tmp_path):
-    def git(*a, cwd):
-        return subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, text=True).stdout
-
-    git("init", "-q", "--bare", "-b", "master", "remote.git", cwd=tmp_path)
-    git("clone", "-q", "remote.git", "work", cwd=tmp_path)
-    work = tmp_path / "work"
-    git("checkout", "-q", "-B", "master", cwd=work)
-    git("config", "push.default", "current", cwd=work)
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    (bin_dir / "python").symlink_to(sys.executable)
-    # A killed run: the row is committed to the WAL, and no connection closes cleanly.
-    subprocess.run([sys.executable, "-c",
-                    "import os, sqlite3; c = sqlite3.connect('pod.db');"
-                    "c.execute('PRAGMA journal_mode=WAL'); c.execute('CREATE TABLE t(x)');"
-                    "c.execute('INSERT INTO t VALUES (7)'); c.commit(); os._exit(1)"], cwd=work)
-    assert (work / "pod.db-wal").stat().st_size > 0
-    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
-    subprocess.run([ROOT / ".github/scripts/save_state.sh", "auto: test", "pod.db", "missing.json"],
-                   cwd=work, check=True, env=env, capture_output=True)
-    git("clone", "-q", "remote.git", "check", cwd=tmp_path)
-    import sqlite3
-    c = sqlite3.connect(tmp_path / "check" / "pod.db")
-    assert c.execute("SELECT x FROM t").fetchall() == [(7,)]
-    c.close()

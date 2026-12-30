@@ -6,6 +6,9 @@
 __pycache__/
 .pytest_cache/
 
+# the live shop database and its backups
+data/
+
 # generated artifacts
 images/
 runs/

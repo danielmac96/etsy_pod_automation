@@ -16,7 +16,7 @@ from src import db
 
 load_dotenv()
 
-DB_PATH = os.environ.get("POD_DB_PATH", "pod.db")
+DB_PATH = db.shop_path()
 
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
@@ -226,4 +226,4 @@ with open("notify_context.json", "w") as f:
         ],
     }, f)
 
-print(f"\nDone. {len(created_lineage_ids)} prompts saved to pod.db.")
+print(f"\nDone. {len(created_lineage_ids)} prompts saved.")
