@@ -17,7 +17,8 @@ IDEA = {
     "visual_concept": "Two stacked words", "target_buyer": "Lifters with desk jobs",
     "why_different": "No drawing, just type", "design_prompt": "Bold text 'SAME FOCUS'",
 }
-SVG = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="5" height="5"/></svg>'
+SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 600"><text x="500" y="350" '
+       'text-anchor="middle" font-family="Anton" font-size="200" fill="#111">SAME FOCUS</text></svg>')
 
 
 # ── where the database lives ──────────────────────────────────────────────────
@@ -176,8 +177,10 @@ def test_unsafe_drawings_are_refused(conn, bad):
 
 
 def test_drawings_may_use_their_own_parts(conn):
-    cw.submit_design(conn, _idea(conn), '<?xml version="1.0"?>\n<svg><path id="a"/>'
-                     '<use href="#a" fill="url(#g)"/><text>Turn on = off</text></svg>\n')
+    parts = ('<linearGradient id="g"><stop stop-color="red"/></linearGradient>'
+             '<path id="a" d="M100 450H400V500H100z"/><use href="#a" x="500" fill="url(#g)"/>')
+    svg = '<?xml version="1.0"?>\n' + SVG.replace("</svg>", parts + "</svg>\n")
+    assert cw.submit_design(conn, _idea(conn), svg)["warnings"] == []
 
 
 def _command(*args):

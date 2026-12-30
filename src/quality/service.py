@@ -6,12 +6,10 @@ import json
 import os
 from typing import Any, Callable, Optional
 
-import requests
-
-from src import db
+from src import db, drawing
 from src.config import env_flag, env_float
 from src.quality import checks
-from src.print_prep import on_white, readable_colors
+from src.print_prep import load_design, on_white, readable_colors
 from src.quality.checks import BLOCKING, ERROR, WARN, Finding
 
 # Bump when a rule changes, so products checked under the old rules are rechecked.
@@ -61,9 +59,7 @@ def _tags(row) -> list[str]:
 # ── network edges (replaceable in tests) ──────────────────────────────────────
 
 def fetch_image(url: str) -> bytes:
-    r = requests.get(url, timeout=60)
-    r.raise_for_status()
-    return r.content
+    return load_design(url)
 
 
 def read_image(data: bytes) -> dict:
@@ -86,7 +82,7 @@ def _reason(e: Exception) -> str:
 
 # ── running ───────────────────────────────────────────────────────────────────
 
-def _image_findings(row, headline, fetch, read) -> tuple[list[Finding], str]:
+def _image_findings(row, headline, fetch, read, svg) -> tuple[list[Finding], str]:
     if not row["image_url"]:
         return [Finding("image_file", checks.FAIL, "There is no design image.")], ""
     try:
@@ -99,7 +95,14 @@ def _image_findings(row, headline, fetch, read) -> tuple[list[Finding], str]:
     out = checks.check_image_file(data, print_width_in=width, colors=colors)
     if out[0].severity in BLOCKING:
         return out, ""
-    out += checks.check_shirt_colors(colors, readable_colors(data, colors))
+    try:
+        fits = readable_colors(data, colors)
+        found = drawing.review(svg, fits) if svg else None
+    except Exception as e:
+        return [*out, Finding("layout", ERROR, f"The drawing could not be checked ({_reason(e)}).")], ""
+    out += checks.check_shirt_colors(colors, found.readable_on if found else fits)
+    if found:
+        return out + _drawing_findings(row, headline, found), found.text
 
     try:
         vision = read(on_white(data))
@@ -121,6 +124,18 @@ def _image_findings(row, headline, fetch, read) -> tuple[list[Finding], str]:
     return out, " ".join([seen, *brands])
 
 
+def _drawing_findings(row, headline, found: drawing.Review) -> list[Finding]:
+    """Claude's drawings hold their words as text, so no AI has to read them."""
+    if found.problems:
+        layout = Finding("layout", checks.FAIL, " ".join(found.problems))
+    elif found.warnings:
+        layout = Finding("layout", WARN, " ".join(found.warnings))
+    else:
+        layout = Finding("layout", checks.PASS, "The layout checks found no problem.")
+    expected = checks.expected_text(row["prompt_text"], headline)
+    return [layout, *checks.check_image_text(expected, found.text)]
+
+
 def run_checks(
     conn,
     lineage_id: str,
@@ -140,7 +155,8 @@ def run_checks(
         *checks.check_title(title),
         *checks.check_tags(tags),
     ]
-    image_findings, seen = _image_findings(row, headline, fetch or fetch_image, read or read_image)
+    image_findings, seen = _image_findings(row, headline, fetch or fetch_image, read or read_image,
+                                           db.drawing_svg(conn, lineage_id))
     findings += image_findings
     expected = checks.expected_text(row["prompt_text"], headline)
     findings += checks.check_protected_phrases({

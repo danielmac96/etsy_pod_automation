@@ -4,7 +4,7 @@ Self-iterating weekly pipeline for an Etsy print-on-demand graphic-tee shop. Gen
 
 **Two human checks, both in the dashboard:**
 
-1. **Ideas:** approve or reject each product idea before any paid image generation.
+1. **Ideas:** approve or reject each product idea before Claude draws it.
 2. **Final products:** approve or reject each finished product (design, mockups, title, description, tags, price) before it is published to Etsy.
 
 Everything between and after the checks is a scheduled script. No setting skips a check, and approvals are one item at a time.
@@ -25,8 +25,8 @@ research_runs → themes → etsy_probes → etsy_listings → concepts → desi
 - **Local Streamlit app** (`scripts/approve_app.py`) — the only human UI (both checks, listings and stats)
 - **Gemini 4 Carbon** — themes, probes, concepts, synthesis, copy
 - **Etsy v3 (REST or MCP) + Printify v1** — market data + draft creation
-- **FAL.ai (Ideogram 4.6) + ImgBB** — image generation + hosting
-- The model for each step is a setting: see `src/models.py`
+- **Claude + resvg** — Claude draws each design as SVG, and `03_print_files.py` turns it into a transparent print file on your computer, for free. Files are in `data/designs`
+- The Gemini model for each step is a setting: see `src/models.py`
 
 ## Quickstart
 
@@ -43,8 +43,9 @@ python scripts/01_research.py --cold-start
 python scripts/02_generate_prompts.py
 # CHECK 1: approve ideas in the dashboard
 streamlit run scripts/approve_app.py
-python scripts/03_generate_images.py
-python scripts/04_generate_copy.py
+# Claude draws the approved ideas (docs/local_shop.md), then:
+python scripts/03_print_files.py
+python scripts/04_generate_copy.py     # or listing text from Claude
 python scripts/06_printify_upload.py
 # CHECK 2: approve finished products in the dashboard, then:
 python scripts/08_publish_etsy.py

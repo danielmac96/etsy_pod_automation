@@ -3,7 +3,7 @@
 Run with:
     streamlit run scripts/approve_app.py
 
-Check 1, Ideas: approve or reject each idea before paid image generation.
+Check 1, Ideas: approve or reject each idea before Claude draws it.
 Check 2, Final products: approve or reject each finished product before it is
 published to Etsy. Both are per item on purpose: Etsy requires individual human
 review, so there is no "approve all".
@@ -24,6 +24,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from src import db as pod_db, publishing, quality  # noqa: E402
+from src.print_prep import design_location  # noqa: E402
 from src.quality.panel import render_checks  # noqa: E402
 
 DB_PATH = str(pod_db.shop_path())
@@ -124,7 +125,7 @@ def _idea_card(r) -> None:
             st.caption("No market research is linked to this idea.")
 
         stored = r["prompt_text"] or ""
-        text = st.text_area("Image prompt", stored, height=120,
+        text = st.text_area("Design instructions", stored, height=120,
                             key=_key("prompt", r, stored))
         edited = text != stored
         cols = st.columns(3)
@@ -144,17 +145,21 @@ def _idea_card(r) -> None:
 
 def render_ideas() -> None:
     st.header("Check 1: Ideas")
-    st.caption("Approving an idea pays for one generated image. Rejected ideas cost nothing.")
+    st.caption("Claude draws the ideas you approve. This costs nothing extra.")
     rows = pod_db.lineage_pending_for_stage(get_conn(), "prompt_review")
     if not rows:
         st.success("No ideas are waiting for you.")
     for r in rows:
         _idea_card(r)
     _undo_list("image_gen", pod_db.lineage_set_prompt_status, "prompt_text")
-    if _count("image_gen"):
-        _run_chain("Create the approved products now", "run_create",
-                   "03_generate_images.py", "04_generate_copy.py", "06_printify_upload.py",
-                   "09_quality_checks.py")
+    drawn = len(pod_db.drawings_waiting(get_conn()))
+    if missing := _count("image_gen") - drawn:
+        st.info(f"Approved ideas waiting for Claude's drawing: {missing}")
+    if missing := _count("copy_gen"):
+        st.info(f"Designs waiting for Claude's listing text: {missing}")
+    if drawn or _count("draft_create"):
+        _run_chain("Create the products that are ready", "run_create",
+                   "03_print_files.py", "06_printify_upload.py", "09_quality_checks.py")
 
 
 # ── check 2: final products ───────────────────────────────────────────────────
@@ -169,7 +174,10 @@ def _product_card(r) -> None:
         images, listing = st.columns([2, 3])
         with images:
             if r["image_url"]:
-                st.image(r["image_url"], caption="Design")
+                try:
+                    st.image(design_location(r["image_url"]), caption="Design")
+                except Exception:  # Streamlit raises its own error for a missing file
+                    st.error("The design file is missing from this computer.")
             if mockups:
                 grid = st.columns(2)
                 for i, url in enumerate(mockups):

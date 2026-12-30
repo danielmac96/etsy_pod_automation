@@ -12,6 +12,7 @@ Product economics are user-defined via env (see .env.example):
                                                        a design skips colors it can't be seen on
   POD_PRINT_SCALE                                    — front print-area scale (0–1)
 """
+import base64
 import json
 import os
 import sys
@@ -25,7 +26,8 @@ PROJECT_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 from src import db
 from src import printify
-from src.print_prep import readable_colors
+from src.drawing import BadDrawing
+from src.print_prep import is_web, load_design, sellable_colors
 
 load_dotenv()
 
@@ -116,10 +118,9 @@ for row in candidates:
         continue
 
     try:
-        image = requests.get(img_url, timeout=60)
-        image.raise_for_status()
-        colors = readable_colors(image.content, VARIANT_COLORS)
-    except (requests.RequestException, OSError) as e:
+        image = load_design(img_url)
+        colors = sellable_colors(image, VARIANT_COLORS, db.drawing_svg(conn, lineage_id))
+    except (requests.RequestException, OSError, RuntimeError, BadDrawing) as e:
         print(f"::warning::Skip {lineage_id[:8]}: design could not be read ({type(e).__name__})")
         continue
     variants = printify.select_variants(
@@ -134,7 +135,9 @@ for row in candidates:
     img_upload = requests.post(
         f"{printify.API_BASE}/uploads/images.json",
         headers=pfy_headers,
-        json={"file_name": f"{safe_name}.png", "url": img_url},
+        json={"file_name": f"{safe_name}.png",
+              **({"url": img_url} if is_web(img_url)
+                 else {"contents": base64.b64encode(image).decode("ascii")})},
         timeout=120,
     )
     if not img_upload.ok:

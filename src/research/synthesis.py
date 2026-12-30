@@ -89,7 +89,7 @@ def build_synthesis_prompt(
         f"  - concept_id: copy from the input\n"
         f"  - rank: 1..{final_count}\n"
         f"  - image_prompt_seed: 1-2 sentence seed that 02_generate_prompts will "
-        f"    expand into the FAL prompt. Lead with the headline_text and the "
+        f"    expand into the design prompt. Lead with the headline_text and the "
         f"    visual direction.\n"
         f"  - scores: {scores}\n"
         f"Return EXACTLY {final_count} entries (or fewer if the pool is "

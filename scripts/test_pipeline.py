@@ -100,20 +100,6 @@ def inspect_prompts_json():
         info(f"  {prompts[0].get('prompt','')[:95]}...")
 
 
-def inspect_images_results():
-    section("03 output → images/results.json (audit log)")
-    p = Path("images/results.json")
-    if not p.exists():
-        warn("Not found — 03 may not have run yet")
-        return
-    data = json.loads(p.read_text())
-    ok(f"{len(data)} image records")
-    for r in data[:10]:
-        lid = r.get("lineage_id") or r.get("page_id") or "n/a"
-        info(f"lineage={lid[:8]}  imgbb={r.get('imgbb_url','n/a')}")
-        info(f"  prompt: {r.get('prompt','')[:80]}...")
-
-
 def inspect_notify_context():
     section("notify_context.json (latest stage written)")
     p = Path("notify_context.json")
@@ -129,7 +115,6 @@ def inspect_all_files():
     section("CHECKPOINT FILE STATUS")
     inspect_keywords_json()
     inspect_prompts_json()
-    inspect_images_results()
     inspect_notify_context()
 
 
@@ -216,14 +201,13 @@ def validate_step(step: str):
 
     if step == "03":
         n = len(_db.lineage_pending_for_stage(conn, "image_gen"))
-        if n: ok(f"{n} lineage rows ready for image generation")
-        else: fail("0 rows with prompt_status='approved' and no image — approve ideas in the dashboard")
-        blank()
-        _env_check("FAL_KEY"); _env_check("IMGBB_API_KEY")
+        m = len(_db.drawings_waiting(conn))
+        if m: ok(f"{m} drawings ready to become print files")
+        else: fail(f"0 drawings waiting ({n} approved ideas have no print file yet)")
     elif step == "04":
         n = len(_db.lineage_pending_for_stage(conn, "copy_gen"))
         if n: ok(f"{n} lineage rows ready for copy generation")
-        else: fail("0 generated images waiting for copy — run 03 first")
+        else: fail("0 designs waiting for copy — run 03 first")
         blank()
         _env_check("GEMINI_API_KEY")
     elif step == "06":

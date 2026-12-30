@@ -548,7 +548,7 @@ def lineage_pending_for_stage(conn, stage: str) -> list[sqlite3.Row]:
 
     stage values:
       'prompt_review'  — CHECK 1: ideas waiting for a person (dashboard)
-      'image_gen'      — approved at check 1, no image yet (script 03, paid)
+      'image_gen'      — approved at check 1, no print file yet (script 03)
       'copy_gen'       — image exists and was not rejected, no copy yet (script 04)
       'draft_create'   — copy exists, no Printify draft yet (script 06)
       'mockup_sync'    — draft exists but its mockups or price aren't saved (script 06)
@@ -633,6 +633,42 @@ def lineage_unpublished_products(conn) -> list[str]:
         "AND image_url IS NOT NULL AND etsy_title IS NOT NULL AND etsy_listing_url IS NULL "
         "AND publish_status IN ('unreviewed', 'approved') ORDER BY created_at"
     )]
+
+
+# ── drawings by Claude ────────────────────────────────────────────────────────
+
+def drawings_waiting(conn) -> list[sqlite3.Row]:
+    """Approved ideas that have a drawing but no print file yet."""
+    return list(conn.execute(
+        "SELECT l.*, b.headline_text AS brief_headline, d.svg FROM lineage l "
+        "JOIN designs d ON d.lineage_id = l.lineage_id "
+        "LEFT JOIN design_briefs b ON b.brief_id = l.brief_id "
+        "WHERE l.prompt_status = 'approved' AND l.image_status != 'rejected' "
+        "AND l.image_url IS NULL ORDER BY l.created_at"
+    ))
+
+
+def link_print_file(conn, lineage_id: str, svg: str, image: str) -> bool:
+    """Give a product its print file. False when the approval was withdrawn or the
+    drawing was replaced while the file was being made."""
+    linked = conn.execute(
+        "UPDATE lineage SET image_url = ?, last_updated_at = ? "
+        f"WHERE lineage_id = ? AND {_IDEA_APPROVED} AND image_url IS NULL "
+        "AND EXISTS (SELECT 1 FROM designs d WHERE d.lineage_id = lineage.lineage_id AND d.svg = ?)",
+        (image, _now(), lineage_id, svg)).rowcount
+    conn.commit()
+    return bool(linked)
+
+
+def drop_drawing(conn, lineage_id: str, svg: str) -> None:
+    """Remove this drawing, unless a newer one has replaced it."""
+    conn.execute("DELETE FROM designs WHERE lineage_id = ? AND svg = ?", (lineage_id, svg))
+    conn.commit()
+
+
+def drawing_svg(conn, lineage_id: str) -> Optional[str]:
+    row = conn.execute("SELECT svg FROM designs WHERE lineage_id = ?", (lineage_id,)).fetchone()
+    return row["svg"] if row else None
 
 
 # ── listing_stats ─────────────────────────────────────────────────────────────
