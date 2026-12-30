@@ -9,13 +9,14 @@ from dotenv import load_dotenv
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(PROJECT_ROOT))
+from src.config import research_uses_etsy
 from src.gemini_client import generate_json
+from src.models import model_for
 from src import db
-from src.config import auto_approve_prompts
 
 load_dotenv()
 
-DB_PATH = os.environ.get("POD_DB_PATH", "pod.db")
+DB_PATH = db.shop_path()
 
 client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 
@@ -96,18 +97,19 @@ def get_rejected_lines(conn) -> list[str]:
 def _build_brief_context(briefs: list[dict]) -> str:
     if not briefs:
         return ""
-    lines = ["\n\nMarket research — design briefs proven by real Etsy data (use as creative fuel):"]
+    lines = ["\n\nDesign briefs for this week (use as creative fuel):"]
     for b in briefs[:3]:
         db_block = b.get("design_brief", {})
-        ev = b.get("evidence", {})
-        sat = ev.get("saturation", "?")
-        vol = ev.get("search_volume_signal", "?")
-        tags = ", ".join(ev.get("etsy_tag_overlap", [])[:6])
+        signal = ""
+        if research_uses_etsy():
+            ev = b.get("evidence", {})
+            tags = ", ".join(ev.get("etsy_tag_overlap", [])[:6])
+            signal = (f' | Etsy signal: volume={ev.get("search_volume_signal", "?")}, '
+                      f'saturation={ev.get("saturation", "?")}, tags=[{tags}]')
         lines.append(
             f'- Concept: "{b["concept_name"]}" | Headline: "{db_block.get("headline_text","")}" '
             f'| Visual: {db_block.get("visual_concept","")} '
-            f'| Target: {db_block.get("target_buyer","")} '
-            f'| Etsy signal: volume={vol}, saturation={sat}, tags=[{tags}]'
+            f'| Target: {db_block.get("target_buyer","")}{signal}'
         )
     return "\n".join(lines)
 
@@ -151,7 +153,7 @@ Generate {PROMPTS_PER_CATEGORY} image generation prompts for screen-print t-shir
 - Be Etsy-sellable: the kind of shirt someone buys for themselves or as a gift
 - Include the slogan/text on the shirt in quotes inside the prompt
 - Include art direction: flat vector, bold typography, two colors, screen print ready, pure white background, isolated artwork
-- Where relevant, draw on or riff from the market research briefs above
+- Where relevant, draw on or riff from the design briefs above
 
 Good format examples:
 - "Bold retro varsity graphic with the text 'SKIPPED LEG DAY (it was a full-day offsite)', flat vector, two colors, screen print ready, pure white background"
@@ -159,7 +161,7 @@ Good format examples:
 
 Return ONLY a JSON array of {PROMPTS_PER_CATEGORY} strings, no explanation."""
 
-    prompts = generate_json(client, prompt)
+    prompts = generate_json(client, prompt, model=model_for("prompts"))
 
     out: list[dict] = []
     for i, p in enumerate(prompts):
@@ -173,7 +175,7 @@ briefs_by_category, briefs_meta = load_design_briefs()
 conn = db.connect(DB_PATH)
 db.run_migrations(conn)
 
-top_lines = _format_top_performers(db.get_top_performers(conn))
+top_lines = _format_top_performers(db.get_top_performers(conn)) if research_uses_etsy() else []
 rejected_lines = get_rejected_lines(conn)
 all_prompts: list[dict] = []
 created_lineage_ids: list[str] = []
@@ -192,10 +194,6 @@ for category, description in CATEGORIES.items():
             prompt_text=prompt_text,
             category=category,
         )
-        # AUTO_APPROVE_PROMPTS=1 opens the Monday gate: prompts go straight
-        # to Wednesday's image gen (which spends FAL credits — default off).
-        if auto_approve_prompts():
-            db.lineage_set_prompt_status(conn, lineage_id, "approved")
         created_lineage_ids.append(lineage_id)
         all_prompts.append({
             "lineage_id": lineage_id,
@@ -212,7 +210,6 @@ with open("prompts.json", "w") as f:
     json.dump(all_prompts, f, indent=2)
 
 # Context for 05_notify.py — items list lets the email render a per-prompt summary table
-_auto = auto_approve_prompts()
 with open("notify_context.json", "w") as f:
     json.dump({
         "count": len(created_lineage_ids),
@@ -220,8 +217,7 @@ with open("notify_context.json", "w") as f:
         "detail": (
             f"{len(created_lineage_ids)} prompts generated across {len(CATEGORIES)} categories "
             f"({PROMPTS_PER_CATEGORY} per category)."
-            + (" AUTO_APPROVE_PROMPTS is on — all prompts were auto-approved and "
-               "will go to image generation on Wednesday." if _auto else "")
+            + " Approve or reject each one before any image is paid for."
         ),
         "items": [
             {"lineage_id": p["lineage_id"], "category": p["category"],
@@ -230,4 +226,4 @@ with open("notify_context.json", "w") as f:
         ],
     }, f)
 
-print(f"\nDone. {len(created_lineage_ids)} prompts saved to pod.db.")
+print(f"\nDone. {len(created_lineage_ids)} prompts saved.")

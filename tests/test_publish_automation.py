@@ -24,6 +24,10 @@ def _drafted_row(conn, **extra) -> str:
         conn, lid,
         image_url="https://i.ibb.co/x/img.png",
         etsy_title="Test Tee",
+        etsy_description="A soft tee.",
+        etsy_tags_json='["gym shirt"]',
+        price_cents=2499,
+        mockup_urls_json='["https://images.printify.com/m1.jpg"]',
         printify_draft_url="https://printify.com/app/shop/123/products/abc123def456/edit",
         **extra,
     )
@@ -95,7 +99,8 @@ def test_migration_backfills_published_rows(tmp_path: Path):
     conn = db.connect(tmp_path / "old.db")
     db.run_migrations(conn, partial_dir)
     lid = db.lineage_create(conn, prompt_text="p", category="Gym Flex")
-    db.lineage_upsert(conn, lid, etsy_listing_url="https://www.etsy.com/listing/1")
+    conn.execute("UPDATE lineage SET etsy_listing_url = 'https://www.etsy.com/listing/1'")
+    conn.commit()
 
     applied = db.run_migrations(conn)  # full dir now includes 0004
     assert "0004_publish_automation.sql" in applied

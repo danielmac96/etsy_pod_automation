@@ -7,7 +7,9 @@ profile, etc. are configured once in Printify → Manage My Stores).
 """
 from __future__ import annotations
 
+import json
 import re
+import time
 from typing import Optional
 
 import requests
@@ -30,29 +32,80 @@ def extract_product_id(draft_url: str | None) -> Optional[str]:
     return m.group(1) if m else None
 
 
-def publish_product(api_key: str, shop_id: str, product_id: str, *, timeout: int = 120) -> dict:
-    """Publish a draft product to the shop's connected sales channel (Etsy).
+def external_of(product: dict) -> dict:
+    """The sales-channel link Printify sets once a product is published.
+    Printify's docs show it both as an object and as a one-item list."""
+    ext = product.get("external")
+    if isinstance(ext, list):
+        ext = ext[0] if ext else None
+    return ext if isinstance(ext, dict) and (ext.get("id") or ext.get("handle")) else {}
 
-    Raises requests.HTTPError on failure. Printify handles the Etsy listing
-    creation asynchronously; 07_track_stats.py picks up the resulting listing
-    URL by title match on its next run.
+
+def etsy_url(external: dict) -> Optional[str]:
+    """Etsy listing URL from the product's link, or None if it isn't clear."""
+    m = re.search(r"etsy\.com/(?:[\w-]+/)*listing/(\d+)", str(external.get("handle") or ""))
+    listing_id = m.group(1) if m else str(external.get("id") or "")
+    return f"https://www.etsy.com/listing/{listing_id}" if listing_id.isdigit() else None
+
+
+def never_sent(e: requests.RequestException) -> bool:
+    """True when the connection was never made, so nothing can have happened."""
+    return isinstance(e, requests.ConnectTimeout)
+
+
+class Client:
+    """Printify calls used for publishing.
+
+    Reads and product updates are safe to repeat, so they are retried on
+    timeouts, 429 and 5xx. The publish request is only repeated after a 429,
+    where Printify has said it did nothing.
     """
-    r = requests.post(
-        f"{API_BASE}/shops/{shop_id}/products/{product_id}/publish.json",
-        headers=headers(api_key),
-        json={
-            "title": True,
-            "description": True,
-            "images": True,
-            "variants": True,
-            "tags": True,
-            "keyFeatures": True,
-            "shipping_template": True,
-        },
-        timeout=timeout,
-    )
-    r.raise_for_status()
-    return r.json() if r.text else {}
+
+    def __init__(self, api_key: str, shop_id: str, *, session=None, sleep=time.sleep,
+                 tries: int = 3):
+        self.shop_id = str(shop_id)
+        self.session = session or requests.Session()
+        self.sleep = sleep
+        self.tries = tries
+        self._headers = headers(api_key)
+
+    def _call(self, method: str, path: str, *, json=None, repeatable: bool = True) -> dict:
+        for attempt in range(1, self.tries + 1):
+            last = attempt == self.tries
+            try:
+                r = self.session.request(method, f"{API_BASE}{path}", headers=self._headers,
+                                         json=json, timeout=60)
+            except (requests.ConnectionError, requests.Timeout):
+                if last or not repeatable:
+                    raise
+                self.sleep(2 ** attempt)
+                continue
+            retry = r.status_code == 429 or (repeatable and r.status_code >= 500)
+            if retry and not last:
+                after = r.headers.get("Retry-After", "")
+                self.sleep(min(int(after), 60) if after.isdigit() else 2 ** attempt)
+                continue
+            r.raise_for_status()
+            return r.json() if r.text else {}
+        raise AssertionError("unreachable")
+
+    def sales_channel(self) -> Optional[str]:
+        shops = self._call("GET", "/shops.json")
+        return next((s.get("sales_channel") for s in shops
+                     if str(s.get("id")) == self.shop_id), None)
+
+    def get_product(self, product_id: str) -> dict:
+        return self._call("GET", f"/shops/{self.shop_id}/products/{product_id}.json")
+
+    def update_product(self, product_id: str, payload: dict) -> dict:
+        return self._call("PUT", f"/shops/{self.shop_id}/products/{product_id}.json", json=payload)
+
+    def publish(self, product_id: str) -> dict:
+        return self._call(
+            "POST", f"/shops/{self.shop_id}/products/{product_id}/publish.json",
+            json={"title": True, "description": True, "images": True, "variants": True,
+                  "tags": True, "keyFeatures": True, "shipping_template": True},
+            repeatable=False)
 
 
 def sanitize_etsy_tags(tags: list) -> list[str]:
@@ -134,3 +187,28 @@ def get_product(api_key: str, shop_id: str, product_id: str, *, timeout: int = 6
     )
     r.raise_for_status()
     return r.json()
+
+
+def product_review_fields(product: dict) -> dict:
+    """Lineage fields for check 2 from a Printify product response.
+
+    Mockups selected for publishing win over the rest, default first. cost_cents
+    is the highest production cost among the enabled variants. Values Printify
+    has not returned yet (mockups can lag) are left out.
+    """
+    images = [i for i in product.get("images") or [] if i.get("src")]
+    images = [i for i in images if i.get("is_selected_for_publishing")] or images
+    images.sort(key=lambda i: not i.get("is_default"))
+    mockups = list(dict.fromkeys(i["src"] for i in images))
+    enabled = [v for v in product.get("variants") or [] if v.get("is_enabled")]
+    prices = [v["price"] for v in enabled if v.get("price")]
+    costs = [v["cost"] for v in enabled if v.get("cost")]
+
+    fields: dict = {}
+    if mockups:
+        fields["mockup_urls_json"] = json.dumps(mockups)
+    if prices:
+        fields["price_cents"] = min(prices)
+    if costs:
+        fields["cost_cents"] = max(costs)
+    return fields

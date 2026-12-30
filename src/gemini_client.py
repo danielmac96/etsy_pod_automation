@@ -1,4 +1,4 @@
-"""Shared Gemini wrapper with model fallback and 503/429 retry logic."""
+"""Shared Gemini wrapper: JSON output, retries, and fallback to other models."""
 from __future__ import annotations
 
 import json
@@ -8,27 +8,27 @@ from typing import Any
 from google import genai
 from google.genai import types as genai_types
 
-_FALLBACK_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-3.8-flash",
-    "gemini-3.5-flash-lite",
-]
+# Tried in order when the chosen model can't answer. Both work without billing.
+_FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+
+# Quota used up, payment needed, no access, or no such model: waiting won't help.
+_TRY_NEXT_MODEL = {402, 403, 404, 429}
 
 
 def generate_json(
     client: genai.Client,
     prompt: str,
     *,
-    model: str = "gemini-2.5-flash",
+    model: str,
     schema: dict | None = None,
     temperature: float = 1.0,
     image_bytes: bytes | None = None,
     image_mime_type: str = "image/png",
 ) -> Any:
-    """Call Gemini with JSON output mode, retrying on 503 and falling back on 429 or 404.
+    """Call Gemini with JSON output. Get `model` from src.models.model_for.
 
     Pass image_bytes for multimodal calls (e.g. the 03 image pre-screen).
+    Gemini 4 ignores temperature; the fallback models use it.
     """
     models_to_try = [model] + [m for m in _FALLBACK_MODELS if m != model]
     last_err: Exception | None = None
@@ -39,40 +39,32 @@ def generate_json(
             genai_types.Part.from_bytes(data=image_bytes, mime_type=image_mime_type),
             prompt,
         ]
+    config = genai_types.GenerateContentConfig(
+        response_mime_type="application/json",
+        response_schema=schema,
+        temperature=temperature,
+        thinking_config=genai_types.ThinkingConfig(thinking_level="HIGH"),
+    )
 
     for m in models_to_try:
         for retry in range(3):
             try:
-                config = genai_types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=temperature,
-                )
-                if schema is not None:
-                    config.response_schema = schema
-                response = client.models.generate_content(
-                    model=m,
-                    contents=contents,
-                    config=config,
-                )
+                response = client.models.generate_content(model=m, contents=contents, config=config)
                 if m != model:
-                    print(f"    (gemini fallback: {m})")
+                    # "::warning::" shows up on the GitHub Actions run page.
+                    print(f"::warning::{model} was not available, so {m} answered instead.")
                 return json.loads(response.text)
-            except Exception as e:
+            except genai.errors.APIError as e:
                 last_err = e
-                err = str(e)
-                if "503" in err or "UNAVAILABLE" in err:
+                if e.code == 503:
                     wait = 15 * (retry + 1)
                     print(f"    Gemini 503 ({m}, attempt {retry+1}), retrying in {wait}s…")
                     time.sleep(wait)
-                elif "429" in err or "RESOURCE_EXHAUSTED" in err:
-                    print(f"    Gemini 429 quota exhausted on {m}, trying next model…")
-                    break  # move to next model
-                elif "404" in err or "NOT_FOUND" in err:
-                    print(f"    Gemini model {m} is not available, trying next model…")
+                elif e.code in _TRY_NEXT_MODEL:
+                    hint = " Is billing on for this Gemini key?" if e.code in (402, 403, 429) else ""
+                    print(f"    Gemini refused {m} ({e.code} {e.status}), trying next model…{hint}")
                     break
                 else:
                     raise
-        else:
-            continue  # all retries for this model exhausted, try next
 
     raise RuntimeError(f"All Gemini models failed. Last error: {last_err}")

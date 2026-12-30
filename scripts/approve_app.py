@@ -1,15 +1,19 @@
-"""Local browser app for approving the weekly Etsy POD pipeline.
+"""Dashboard for the two human checks in the Etsy POD pipeline.
 
 Run with:
     streamlit run scripts/approve_app.py
 
-Reads and writes pod.db directly. Replaces the Notion approval UI.
-Tabs: Prompts (Mon) → Images (Wed) → Drafts (Thu) → Stats.
+Check 1, Ideas: approve or reject each idea before paid image generation.
+Check 2, Final products: approve or reject each finished product before it is
+published to Etsy. Both are per item on purpose: Etsy requires individual human
+review, so there is no "approve all".
+
+Reads and writes the shop database only through the src/db.py helpers.
 """
 from __future__ import annotations
 
+import hashlib
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -19,9 +23,10 @@ import streamlit as st
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from src import db as pod_db  # noqa: E402
+from src import db as pod_db, publishing, quality  # noqa: E402
+from src.quality.panel import render_checks  # noqa: E402
 
-DB_PATH = os.environ.get("POD_DB_PATH", str(PROJECT_ROOT / "pod.db"))
+DB_PATH = str(pod_db.shop_path())
 
 
 # ── shared helpers ────────────────────────────────────────────────────────────
@@ -33,32 +38,18 @@ def get_conn():
     return conn
 
 
-def _refresh():
-    st.cache_data.clear()
-    st.rerun()
+def _key(name: str, row, value) -> str:
+    """Widget key that changes with the stored value, so a field always starts
+    from what is in the database and never from an older version of the item."""
+    return f"{name}_{row['lineage_id']}_{hashlib.sha1(repr(value).encode()).hexdigest()[:8]}"
 
 
-@st.cache_data(ttl=5)
-def _counts() -> dict:
-    conn = get_conn()
-    return {
-        "prompts":  len(pod_db.lineage_pending_for_stage(conn, "prompt_review")),
-        "images":   len(pod_db.lineage_pending_for_stage(conn, "image_review")),
-        "drafts":   len(pod_db.lineage_pending_for_stage(conn, "etsy_publish")),
-    }
+def _dollars(cents: int | None) -> str:
+    return f"${cents / 100:,.2f}" if cents else "unknown"
 
 
-def _git(*args: str) -> tuple[int, str]:
-    proc = subprocess.run(
-        ["git", *args], cwd=PROJECT_ROOT,
-        capture_output=True, text=True,
-    )
-    return proc.returncode, (proc.stdout + proc.stderr).strip()
-
-
-def _checkpoint_wal() -> None:
-    """Flush WAL writes back to pod.db so git sees the latest approvals."""
-    get_conn().execute("PRAGMA wal_checkpoint(TRUNCATE)")
+def _count(stage: str) -> int:
+    return len(pod_db.lineage_pending_for_stage(get_conn(), stage))
 
 
 def _run_script(script_name: str, log_area) -> int:
@@ -76,168 +67,225 @@ def _run_script(script_name: str, log_area) -> int:
     return proc.returncode
 
 
-# ── sidebar ───────────────────────────────────────────────────────────────────
-
-st.set_page_config(page_title="Etsy POD — Approvals", page_icon="🧵", layout="wide")
-st.sidebar.title("Etsy POD")
-st.sidebar.caption(f"DB: `{DB_PATH}`")
-
-counts = _counts()
-st.sidebar.metric("Prompts pending", counts["prompts"])
-st.sidebar.metric("Images pending",  counts["images"])
-st.sidebar.metric("Drafts pending",  counts["drafts"])
-
-with st.sidebar.expander("Git sync", expanded=False):
-    if st.button("Pull latest pod.db"):
-        _checkpoint_wal()
-        rc, out = _git("pull", "--rebase")
-        st.code(out or f"exit {rc}")
-        _refresh()
-    if st.button("Push approvals"):
-        _checkpoint_wal()
-        _git("add", "pod.db")
-        rc_c, out_c = _git("commit", "-m", "approvals: local browser app")
-        rc_p, out_p = _git("push")
-        st.code((out_c + "\n" + out_p) or f"commit={rc_c} push={rc_p}")
+def _run_chain(label: str, key: str, *scripts: str) -> None:
+    if st.button(label, key=key):
+        log = st.expander("Log", expanded=True).empty()
+        rc = 0
+        for script in scripts:
+            rc = _run_script(script, log)
+            if rc != 0:
+                break
+        (st.success if rc == 0 else st.error)(
+            "Finished." if rc == 0 else f"{script} failed with exit code {rc}.")
 
 
-# ── tabs ──────────────────────────────────────────────────────────────────────
-
-tab_names = ["Prompts", "Images", "Drafts", "Stats"]
-qp = st.query_params.get("tab")
-default_idx = {"prompts": 0, "images": 1, "drafts": 2, "stats": 3}.get(qp or "", 0)
-# Streamlit doesn't expose a "select tab" API, so we render all four; the deep-link
-# is purely informational (the user can click the tab themselves).
-tab_p, tab_i, tab_d, tab_s = st.tabs(tab_names)
-
-
-# ── tab: Prompts ─────────────────────────────────────────────────────────────
-
-with tab_p:
-    st.header("Prompts to review (Monday)")
-    conn = get_conn()
-    rows = pod_db.lineage_pending_for_stage(conn, "prompt_review")
+def _undo_list(stage: str, set_status, label_field: str) -> None:
+    """Approved items that have not been acted on yet can go back to review."""
+    rows = pod_db.lineage_pending_for_stage(get_conn(), stage)
+    if stage == "publish":  # too late to undo once it has gone to Printify
+        rows = [r for r in rows if not publishing.is_sent(get_conn(), r["lineage_id"])]
     if not rows:
-        st.success("Nothing pending. Either Monday's research hasn't run yet or "
-                   "all prompts are already reviewed.")
-    else:
-        c1, c2 = st.columns(2)
-        if c1.button(f"✅ Approve all ({len(rows)})", key="approve_all_prompts"):
-            for r in rows:
-                pod_db.lineage_set_prompt_status(conn, r["lineage_id"], "approved")
-            _refresh()
-        if c2.button(f"❌ Reject all ({len(rows)})", key="reject_all_prompts"):
-            for r in rows:
-                pod_db.lineage_set_prompt_status(conn, r["lineage_id"], "rejected")
-            _refresh()
-
+        return
+    with st.expander(f"Approved, waiting for the next step ({len(rows)})"):
         for r in rows:
-            with st.container(border=True):
-                top = st.columns([3, 1, 1])
-                top[0].markdown(f"**{r['category'] or '—'}**  ·  `{r['lineage_id'][:8]}`")
-                if top[1].button("✅ Approve", key=f"a_p_{r['lineage_id']}"):
-                    pod_db.lineage_set_prompt_status(conn, r["lineage_id"], "approved")
-                    _refresh()
-                if top[2].button("❌ Reject", key=f"r_p_{r['lineage_id']}"):
-                    pod_db.lineage_set_prompt_status(conn, r["lineage_id"], "rejected")
-                    _refresh()
-                st.text_area("Prompt", r["prompt_text"] or "", height=120,
-                             key=f"pt_{r['lineage_id']}", disabled=True,
-                             label_visibility="collapsed")
-
-        st.divider()
-        if st.button("▶ Generate images for all approved prompts now"):
-            log = st.expander("Image generation log", expanded=True).empty()
-            rc = _run_script("03_generate_images.py", log)
-            (st.success if rc == 0 else st.error)(f"Script exited {rc}")
-            _refresh()
+            cols = st.columns([5, 1])
+            cols[0].text(r[label_field] or "")
+            if cols[1].button("Undo", key=f"undo_{stage}_{r['lineage_id']}"):
+                set_status(get_conn(), r["lineage_id"], "unreviewed")
+                st.rerun()
 
 
-# ── tab: Images ──────────────────────────────────────────────────────────────
+# ── check 1: ideas ────────────────────────────────────────────────────────────
 
-with tab_i:
-    st.header("Images to review (Wednesday)")
+def _idea_card(r) -> None:
     conn = get_conn()
-    rows = pod_db.lineage_pending_for_stage(conn, "image_review")
-    if not rows:
-        st.success("No images pending review.")
-    else:
-        c1, c2 = st.columns(2)
-        if c1.button(f"✅ Approve all ({len(rows)})", key="approve_all_imgs"):
-            for r in rows:
-                pod_db.lineage_set_image_status(conn, r["lineage_id"], "approved")
-            _refresh()
-        if c2.button(f"❌ Reject all ({len(rows)})", key="reject_all_imgs"):
-            for r in rows:
-                pod_db.lineage_set_image_status(conn, r["lineage_id"], "rejected")
-            _refresh()
+    lid = r["lineage_id"]
+    research = pod_db.lineage_research_context(conn, lid)
+    with st.container(border=True):
+        st.subheader(research["headline_text"] if research else (r["category"] or "Idea"))
+        if research:
+            st.write(research["visual_concept"])
+            facts = [
+                ("Theme", research["theme_name"]),
+                ("Buyer", research["target_buyer"]),
+                ("Why it is different", research["differentiation_note"]),
+            ]
+            has_market_data = research["volume_signal"] not in (None, "", "unknown")
+            if has_market_data:
+                facts += [("Etsy demand", research["volume_signal"]),
+                          ("Etsy competition", research["saturation"])]
+            if research["price_p25_usd"] and research["price_p75_usd"]:
+                facts.append(("Typical price", f"${research['price_p25_usd']:.2f} to "
+                                               f"${research['price_p75_usd']:.2f}"))
+            st.markdown("  \n".join(f"**{k}:** {v}" for k, v in facts if v))
+            if not has_market_data:
+                st.caption("No market data was used, so judge the demand yourself.")
+        else:
+            st.caption("No market research is linked to this idea.")
 
+        stored = r["prompt_text"] or ""
+        text = st.text_area("Image prompt", stored, height=120,
+                            key=_key("prompt", r, stored))
+        edited = text != stored
         cols = st.columns(3)
-        for i, r in enumerate(rows):
-            with cols[i % 3]:
-                with st.container(border=True):
-                    if r["image_url"]:
-                        st.image(r["image_url"], use_container_width=True)
-                    st.caption(f"{r['category'] or '—'} · `{r['lineage_id'][:8]}`")
-                    with st.expander("Prompt"):
-                        st.text(r["prompt_text"] or "")
-                    bc = st.columns(2)
-                    if bc[0].button("✅", key=f"a_i_{r['lineage_id']}"):
-                        pod_db.lineage_set_image_status(conn, r["lineage_id"], "approved")
-                        _refresh()
-                    if bc[1].button("❌", key=f"r_i_{r['lineage_id']}"):
-                        pod_db.lineage_set_image_status(conn, r["lineage_id"], "rejected")
-                        _refresh()
-
-        st.divider()
-        if st.button("▶ Generate copy + Printify drafts for approved images now"):
-            log = st.expander("Copy + Printify log", expanded=True).empty()
-            rc = _run_script("04_generate_copy.py", log)
-            if rc == 0:
-                rc = _run_script("06_printify_upload.py", log)
-            (st.success if rc == 0 else st.error)(f"Script chain exited {rc}")
-            _refresh()
+        if cols[0].button("Approve", key=f"approve_idea_{lid}", type="primary",
+                          disabled=edited or not stored.strip()) and not edited:
+            pod_db.lineage_set_prompt_status(conn, lid, "approved")
+            st.rerun()
+        if cols[1].button("Reject", key=f"reject_idea_{lid}"):
+            pod_db.lineage_set_prompt_status(conn, lid, "rejected")
+            st.rerun()
+        if edited:
+            if cols[2].button("Save changes", key=f"save_idea_{lid}"):
+                pod_db.lineage_upsert(conn, lid, prompt_text=text)
+                st.rerun()
+            st.info("Save your changes before approving.")
 
 
-# ── tab: Drafts ──────────────────────────────────────────────────────────────
-
-with tab_d:
-    st.header("Printify drafts → Etsy (Thursday)")
-    conn = get_conn()
-    rows = pod_db.lineage_pending_for_stage(conn, "etsy_publish")
+def render_ideas() -> None:
+    st.header("Check 1: Ideas")
+    st.caption("Approving an idea pays for one generated image. Rejected ideas cost nothing.")
+    rows = pod_db.lineage_pending_for_stage(get_conn(), "prompt_review")
     if not rows:
-        st.success("No drafts awaiting an Etsy URL.")
-    else:
-        st.caption("Sunday's stats sync auto-detects Etsy URLs by title. Use the "
-                   "manual paste only if you need it before then.")
-        for r in rows:
-            with st.container(border=True):
-                cols = st.columns([3, 2])
-                cols[0].markdown(f"**{r['etsy_title'] or '(no title)'}**")
-                cols[0].markdown(
-                    f"[Open Printify draft]({r['printify_draft_url']})"
-                    if r["printify_draft_url"] else "_no draft URL_"
-                )
-                pasted = cols[1].text_input("Etsy listing URL",
-                                            key=f"etsy_{r['lineage_id']}",
-                                            placeholder="https://www.etsy.com/listing/...")
-                if cols[1].button("Save URL", key=f"save_{r['lineage_id']}") and pasted:
-                    pod_db.lineage_upsert(conn, r["lineage_id"],
-                                          etsy_listing_url=pasted)
-                    pod_db.lineage_set_draft_status(conn, r["lineage_id"], "published")
-                    _refresh()
-
-        st.divider()
-        if st.button("▶ Run stats sync now (also auto-detects Etsy URLs)"):
-            log = st.expander("Stats sync log", expanded=True).empty()
-            rc = _run_script("07_track_stats.py", log)
-            (st.success if rc == 0 else st.error)(f"Script exited {rc}")
-            _refresh()
+        st.success("No ideas are waiting for you.")
+    for r in rows:
+        _idea_card(r)
+    _undo_list("image_gen", pod_db.lineage_set_prompt_status, "prompt_text")
+    if _count("image_gen"):
+        _run_chain("Create the approved products now", "run_create",
+                   "03_generate_images.py", "04_generate_copy.py", "06_printify_upload.py",
+                   "09_quality_checks.py")
 
 
-# ── tab: Stats ───────────────────────────────────────────────────────────────
+# ── check 2: final products ───────────────────────────────────────────────────
 
-with tab_s:
+def _product_card(r) -> None:
+    conn = get_conn()
+    lid = r["lineage_id"]
+    mockups = json.loads(r["mockup_urls_json"] or "[]")
+    tags = json.loads(r["etsy_tags_json"] or "[]")
+
+    with st.container(border=True):
+        images, listing = st.columns([2, 3])
+        with images:
+            if r["image_url"]:
+                st.image(r["image_url"], caption="Design")
+            if mockups:
+                grid = st.columns(2)
+                for i, url in enumerate(mockups):
+                    grid[i % 2].image(url, caption=f"Mockup {i + 1}")
+            if r["printify_draft_url"]:
+                st.markdown(f"[Open in Printify]({r['printify_draft_url']})")
+
+        with listing:
+            title = st.text_input("Title", r["etsy_title"] or "",
+                                  key=_key("title", r, r["etsy_title"]))
+            description = st.text_area("Description", r["etsy_description"] or "", height=220,
+                                       key=_key("desc", r, r["etsy_description"]))
+            st.caption("Etsy requires the description to say that AI helped make the design, "
+                       "and the production partner to be disclosed. Keep those lines.")
+            tag_text = st.text_area("Tags, separated by commas", ", ".join(tags),
+                                    key=_key("tags", r, r["etsy_tags_json"]))
+            price = st.number_input("Price in US dollars", min_value=0.0, step=0.5,
+                                    value=(r["price_cents"] or 0) / 100, format="%.2f",
+                                    key=_key("price", r, r["price_cents"]))
+            price_cents = round(price * 100)
+            if r["cost_cents"]:
+                st.caption(
+                    f"Printify cost is up to {_dollars(r['cost_cents'])} per item, so "
+                    f"${(price_cents - r['cost_cents']) / 100:,.2f} is left before shipping "
+                    "and Etsy fees. The price applies to every size and color.")
+            else:
+                st.caption("Printify's cost is not known yet.")
+
+            new_tags = [t.strip() for t in tag_text.split(",") if t.strip()]
+            changes = {
+                field: value for field, value, stored in (
+                    ("etsy_title", title, r["etsy_title"] or ""),
+                    ("etsy_description", description, r["etsy_description"] or ""),
+                    ("price_cents", price_cents, r["price_cents"] or 0),
+                ) if value != stored
+            }
+            if new_tags != tags:
+                changes["etsy_tags_json"] = json.dumps(new_tags)
+
+            problems = pod_db.product_review_problems(r)
+            for problem in problems:
+                st.warning(problem)
+            render_checks(st, conn, lid)
+            problems += quality.publish_blockers(conn, lid)
+
+            cols = st.columns(3)
+            if cols[0].button("Approve", key=f"approve_product_{lid}", type="primary",
+                              disabled=bool(changes or problems)) and not (changes or problems):
+                pod_db.lineage_set_publish_status(conn, lid, "approved")
+                st.rerun()
+            if cols[1].button("Reject", key=f"reject_product_{lid}"):
+                pod_db.lineage_set_publish_status(conn, lid, "rejected")
+                st.rerun()
+            if changes:
+                if cols[2].button("Save changes", key=f"save_product_{lid}"):
+                    pod_db.lineage_upsert(conn, lid, **changes)
+                    st.rerun()
+                st.info("Save your changes before approving.")
+
+
+def render_products() -> None:
+    st.header("Check 2: Final products")
+    st.caption("Approving a product publishes it to Etsy, which charges a listing fee. "
+               "Nothing is published without your approval here.")
+    rows = pod_db.lineage_pending_for_stage(get_conn(), "publish_review")
+    if not rows:
+        st.success("No finished products are waiting for you.")
+    if _count("mockup_sync"):
+        st.info("Some products have no mockups or price saved yet, so they can't be approved.")
+        _run_chain("Load missing mockups and prices", "run_mockups", "06_printify_upload.py")
+    for r in rows:
+        _product_card(r)
+    _undo_list("publish", pod_db.lineage_set_publish_status, "etsy_title")
+    if _count("publish"):
+        _run_chain("Publish the approved products now", "run_publish", "08_publish_etsy.py")
+
+
+# ── listings and results ──────────────────────────────────────────────────────
+
+JOB_LABELS = {
+    "sent": "Sent to Etsy, waiting for the listing",
+    "failed": "Not published yet, will be tried again",
+    "needs_attention": "Needs your attention",
+}
+
+
+def render_listings() -> None:
+    st.header("On the way to Etsy")
+    conn = get_conn()
+    jobs = publishing.open_jobs(conn)
+    if not jobs:
+        st.success("Nothing is stuck. Every product sent to Etsy has its listing link.")
+    for job in jobs:
+        lid = job["lineage_id"]
+        with st.container(border=True):
+            st.markdown(f"**{job['etsy_title'] or '(no title)'}**")
+            st.write(JOB_LABELS[job["state"]])
+            if job["last_error"]:
+                st.warning(job["last_error"])
+            st.markdown(f"[Open in Printify]({job['printify_draft_url']})")
+            if job["state"] == "needs_attention":
+                st.caption("Check your Etsy shop first. If the listing is there, paste its "
+                           "link. If it is not, allow another try.")
+                if st.button("Not on Etsy, try again", key=f"retry_{lid}"):
+                    publishing.reset_for_retry(conn, lid)
+                    st.rerun()
+            if job["state"] != "failed":
+                pasted = st.text_input("Etsy listing URL", key=f"etsy_{lid}",
+                                       placeholder="https://www.etsy.com/listing/...")
+                if st.button("Save link", key=f"save_{lid}") and pasted:
+                    publishing.record_live(conn, lid, pasted)
+                    st.rerun()
+    _run_chain("Find links and update stats now", "run_stats", "07_track_stats.py")
+
+
+def render_stats() -> None:
     st.header("Feedback signal (last 4 weeks)")
     conn = get_conn()
     sig = pod_db.load_feedback_signal(conn)
@@ -270,10 +318,35 @@ with tab_s:
                      use_container_width=True, hide_index=True)
 
     st.divider()
-    if st.button("▶ Run weekly research now (creates Monday's prompts)"):
-        log = st.expander("Research log", expanded=True).empty()
-        rc = _run_script("01_research.py", log)
-        if rc == 0:
-            rc = _run_script("02_generate_prompts.py", log)
-        (st.success if rc == 0 else st.error)(f"Script chain exited {rc}")
-        _refresh()
+    _run_chain("Research new ideas now", "run_research",
+               "01_research.py", "02_generate_prompts.py")
+
+
+# ── page ──────────────────────────────────────────────────────────────────────
+
+PAGES = {
+    "ideas":    ("Check 1: Ideas", render_ideas, "prompt_review"),
+    "products": ("Check 2: Final products", render_products, "publish_review"),
+    "listings": ("Listings", render_listings, None),
+    "stats":    ("Stats", render_stats, None),
+}
+
+
+def _page_label(page: str) -> str:
+    label, _, stage = PAGES[page]
+    return f"{label} ({_count(stage)})" if stage else label
+
+
+st.set_page_config(page_title="Etsy POD dashboard", page_icon="🧵", layout="wide")
+st.sidebar.title("Etsy POD")
+
+# Notification emails link to ?tab=ideas and ?tab=products.
+linked = st.query_params.get("tab")
+page = st.sidebar.radio(
+    "Page", list(PAGES), format_func=_page_label, label_visibility="collapsed",
+    index=list(PAGES).index(linked) if linked in PAGES else 0,
+)
+
+st.sidebar.caption(f"Database: `{DB_PATH}`")
+
+PAGES[page][1]()

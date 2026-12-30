@@ -1,4 +1,8 @@
-"""Research orchestrator: themes → probes → mining → concepts → briefs.
+"""Research orchestrator: themes → concepts → briefs.
+
+By default ideas come from the shop's niches, its recent themes and its
+rejections, with no Etsy data at all (see RESEARCH_USE_ETSY in src/config.py).
+The Etsy stages described next run only when that setting is on.
 
 Reads feedback from pod.db (cold-start sentinel on first run), generates
 themes via Gemini, probes Etsy on dual sort modes, mines saturation/volume
@@ -28,7 +32,9 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.config import research_uses_etsy
 from src.gemini_client import generate_json
+from src.models import model_for
 from src.schemas import (
     DesignBrief, DesignBriefContent, Evidence, ResearchRun,
 )
@@ -75,16 +81,17 @@ parser.add_argument("--seed", type=int, default=None)
 parser.add_argument("--n-themes", type=int, default=N_THEMES)
 parser.add_argument("--listings-per-probe", type=int, default=LISTINGS_PER_PROBE_DEFAULT)
 parser.add_argument("--final-count", type=int, default=FINAL_BRIEF_COUNT)
-parser.add_argument("--db-path", type=str, default="pod.db")
+parser.add_argument("--db-path", type=str, default=str(db.shop_path()))
 args = parser.parse_args()
 
 if args.seed is not None:
     random.seed(args.seed)
 
-# Without Etsy data the run always ends with no concepts, so stop before
-# spending Gemini calls on it.
-if not (args.dry_run or os.environ.get("ETSY_API_KEY") or os.environ.get("ETSY_USE_MCP") == "1"):
-    sys.exit("[!] ETSY_API_KEY is not set. Research needs Etsy search results.")
+USE_ETSY = research_uses_etsy()
+
+# Stop before spending Gemini calls when the Etsy searches cannot work.
+if USE_ETSY and not (args.dry_run or os.environ.get("ETSY_API_KEY") or os.environ.get("ETSY_USE_MCP") == "1"):
+    sys.exit("[!] ETSY_API_KEY is not set. RESEARCH_USE_ETSY=1 needs it.")
 
 # ── setup ─────────────────────────────────────────────────────────────────────
 run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -96,9 +103,9 @@ conn = db.connect(args.db_path)
 db.run_migrations(conn)
 
 gemini_client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
-gen_fn = partial(generate_json, gemini_client, model="gemini-2.5-flash")
+gen_fn = partial(generate_json, gemini_client, model=model_for("research"))
 
-etsy = get_etsy_client(cache_dir=run_dir / "etsy_cache", rps=5.0)
+etsy = get_etsy_client(cache_dir=run_dir / "etsy_cache", rps=5.0) if USE_ETSY else None
 
 
 def _log(name: str, payload) -> None:
@@ -108,7 +115,7 @@ def _log(name: str, payload) -> None:
 
 # ── 1. Feedback signal ────────────────────────────────────────────────────────
 print(f"[01] Loading feedback signal (db={args.db_path})…")
-signal = db.load_feedback_signal(conn) if not args.cold_start else {
+signal = db.load_feedback_signal(conn, use_etsy_stats=USE_ETSY) if not args.cold_start else {
     "is_cold_start": True, "weeks_analyzed": 0, "top_winning_briefs": [],
     "underrepresented_categories": [], "winning_style_tags": [],
     "recently_explored_themes": [],
@@ -122,7 +129,7 @@ _log("01_feedback_signal", signal)
 # ── 1b. Etsy trending enrichment (MCP only) ───────────────────────────────────
 # Pulls get_trending_listings to weight theme generation toward what's hot now.
 # Silently skipped when ETSY_USE_MCP is not set (REST client has no trending endpoint).
-if os.environ.get("ETSY_USE_MCP") == "1":
+if USE_ETSY and os.environ.get("ETSY_USE_MCP") == "1":
     try:
         from collections import Counter
         trending_raw = etsy.get_trending_listings(limit=50)
@@ -147,7 +154,9 @@ config = {
     "listings_per_probe": args.listings_per_probe,
     "final_brief_count": args.final_count,
     "categories": CATEGORIES,
+    "model": model_for("research"),
     "dry_run": args.dry_run,
+    "uses_etsy": USE_ETSY,
     "cold_start": bool(args.cold_start or signal.get("is_cold_start")),
 }
 db.create_run(conn, run_id, config, BRAND_VOICE,
@@ -174,11 +183,12 @@ for t in themes:
 _log("02_themes", [vars(t) for t in themes])
 
 # ── 4. Probes ─────────────────────────────────────────────────────────────────
-print(f"[03] Generating + running probes for {len(themes_kept)} unique themes…")
+print(f"[03] Generating + running probes for {len(themes_kept)} unique themes…" if USE_ETSY
+      else "[03] Etsy searches are off; ideas come from the shop's niches alone.")
 theme_listings: dict[str, list] = {}
 probe_count = 0
 probe_errors: list[str] = []
-for theme in themes_kept:
+for theme in themes_kept if USE_ETSY else []:
     probes = probe_mod.generate_probes(gen_fn=gen_fn, theme=theme)
     if not probes:
         theme_listings[theme.theme_id] = []
@@ -214,9 +224,8 @@ if probe_errors and len(probe_errors) == probe_count:
     sys.exit(f"[!] Every Etsy search failed. First error: {probe_errors[0]}")
 
 # ── 5. Mining ─────────────────────────────────────────────────────────────────
-print("[04] Mining theme landscapes…")
 theme_mining: dict[str, dict] = {}
-for theme in themes_kept:
+for theme in themes_kept if USE_ETSY else []:
     listings = theme_listings.get(theme.theme_id, [])
     m = mine_theme(listings)
     theme_mining[theme.theme_id] = m
@@ -230,19 +239,19 @@ print("[05] Extracting concepts per theme…")
 all_concepts: list = []
 for theme in themes_kept:
     listings = theme_listings.get(theme.theme_id, [])
-    if not listings:
+    if USE_ETSY and not listings:
         print(f"    [{theme.theme_name[:40]}] skipped (no listings)")
         continue
     cs = concept_mod.extract_concepts(
         gen_fn=gen_fn, theme=theme, listings=listings,
-        mining=theme_mining[theme.theme_id],
+        mining=theme_mining.get(theme.theme_id, {}),
     )
     all_concepts.extend(cs)
     db.insert_concepts(conn, cs)
     print(f"    [{theme.theme_name[:32]:32s}] +{len(cs)} concepts")
 
 if not all_concepts:
-    print("[!] No concepts extracted (likely no Etsy data). Aborting before synthesis.")
+    print("[!] No concepts extracted. Aborting before synthesis.")
     db.finish_run(conn, run_id)
     sys.exit(2)
 
@@ -322,6 +331,7 @@ summary_lines = [
     f"- cold_start: **{signal.get('is_cold_start')}**",
     f"- themes generated: {len(themes)} (kept unique: {len(themes_kept)}, "
     f"dropped near-dups: {len(dropped)})",
+    f"- Etsy data used: {'yes' if USE_ETSY else 'no'}",
     f"- probes fired: {probe_count} ({len(probe_errors)} failed)",
     f"- concepts extracted: {len(all_concepts)}",
     f"- briefs ranked: {len(brief_rows)}",

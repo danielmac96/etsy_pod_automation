@@ -63,7 +63,20 @@ def build_synthesis_prompt(
     final_count: int,
     brand_voice: str,
     feedback_signal: dict,
+    has_market_data: bool = True,
 ) -> str:
+    if has_market_data:
+        scores = (
+            "numbers in [0,1] for volume, inv_saturation, originality, voice_fit, "
+            "image_feasibility, freshness; winner_similarity_bonus in [0, 0.1]. "
+            "Use the mined values where given; estimate originality / voice_fit / "
+            "image_feasibility yourself."
+        )
+    else:
+        scores = (
+            "numbers in [0,1] for originality, voice_fit, image_feasibility. "
+            "There is no market data, so do not guess at demand or competition."
+        )
     return (
         f"You are the chief curator. Across ALL themes below, pick the top "
         f"{final_count} concepts to ship this week. You may pick multiple "
@@ -78,11 +91,7 @@ def build_synthesis_prompt(
         f"  - image_prompt_seed: 1-2 sentence seed that 02_generate_prompts will "
         f"    expand into the FAL prompt. Lead with the headline_text and the "
         f"    visual direction.\n"
-        f"  - scores: numbers in [0,1] for volume, inv_saturation, "
-        f"    originality, voice_fit, image_feasibility, freshness; "
-        f"    winner_similarity_bonus in [0, 0.1]. Use the mined values where "
-        f"    given; estimate originality / voice_fit / image_feasibility "
-        f"    yourself.\n"
+        f"  - scores: {scores}\n"
         f"Return EXACTLY {final_count} entries (or fewer if the pool is "
         f"smaller), ordered by rank ascending."
     )
@@ -91,7 +100,14 @@ def build_synthesis_prompt(
 def _composite(scores: dict, theme_mining: dict) -> float:
     """Apply RESEARCH_WEIGHTS to per-concept scores. Falls back to theme-level
     mining values for volume / inv_saturation / freshness if Gemini omitted them.
+    Without mining values only the creative scores count, scaled to 0..1.
     """
+    if not theme_mining:
+        creative = ("originality", "voice_fit", "image_feasibility")
+        total = sum(RESEARCH_WEIGHTS[k] * float(0.5 if scores.get(k) is None else scores[k])
+                    for k in creative)
+        return round(total / sum(RESEARCH_WEIGHTS[k] for k in creative), 4)
+
     def pick(name: str, theme_key: str | None = None, default: float = 0.5) -> float:
         v = scores.get(name)
         if v is not None:
@@ -166,7 +182,7 @@ def synthesize_briefs(
             "visual_concept": c.visual_concept,
             "style_tags": c.style_tags,
             "differentiation_note": c.differentiation_note,
-            "mining": {
+            **({"mining": {
                 "saturation": m.get("saturation"),
                 "volume_signal": m.get("volume_signal"),
                 "freshness_pct_last_90d": m.get("freshness_pct_last_90d"),
@@ -174,7 +190,7 @@ def synthesize_briefs(
                 "price_p25_usd": m.get("price_p25_usd"),
                 "price_p75_usd": m.get("price_p75_usd"),
                 "n_listings": m.get("n_listings"),
-            },
+            }} if m else {}),
         })
 
     raw = gen_fn(
@@ -183,6 +199,7 @@ def synthesize_briefs(
             final_count=final_count,
             brand_voice=brand_voice,
             feedback_signal=feedback_signal,
+            has_market_data=bool(theme_mining),
         ),
         schema=SYNTHESIS_SCHEMA,
     )

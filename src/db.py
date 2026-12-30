@@ -1,8 +1,10 @@
 """SQLite persistence for the self-iterating Etsy POD pipeline.
 
-pod.db is the system of record: it holds the analytical brain (themes,
+The shop's database is a file on the owner's computer, data/shop.db, which is never
+sent to GitHub. It is the system of record: it holds the analytical brain (themes,
 probes, listings, concepts, briefs, stats) and the human-approval state
-(lineage.prompt_status / image_status / draft_status). The Streamlit
+(lineage.prompt_status for ideas, lineage.publish_status for
+finished products). The Streamlit
 local app at scripts/approve_app.py is the human UI.
 
 Migration files live under migrations/ and are applied in lexical order.
@@ -13,14 +15,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "migrations"
+ROOT = Path(__file__).resolve().parent.parent
+MIGRATIONS_DIR = ROOT / "migrations"
+BACKUPS_KEPT = 30
 
 
 def _now() -> str:
@@ -28,6 +33,52 @@ def _now() -> str:
 
 
 # ── connection ────────────────────────────────────────────────────────────────
+
+def _copy_database(source: Path, target: Path) -> None:
+    """Copy a database that may be in use. The target appears only when complete."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = target.with_name(f"{target.name}.{uuid.uuid4().hex[:8]}.part")
+    src = sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True)
+    dst = sqlite3.connect(part)
+    try:
+        src.backup(dst)
+        # Leave WAL mode, so the copy is one complete file.
+        dst.execute("PRAGMA journal_mode = DELETE")
+    finally:
+        src.close()
+        dst.close()
+    try:
+        # Unlike a rename, a hard link never replaces a file made in the meantime.
+        os.link(part, target)
+    except FileExistsError:
+        pass
+    finally:
+        part.unlink()
+
+
+def shop_path(root: Path = ROOT) -> Path:
+    """The shop's database: POD_DB_PATH, or data/shop.db.
+
+    The first use of data/shop.db starts it from pod.db, the last copy kept in git.
+    The first use each day saves a copy in data/backups.
+    """
+    if os.environ.get("POD_DB_PATH"):
+        return Path(os.environ["POD_DB_PATH"])
+    shop = root / "data" / "shop.db"
+    backups = shop.parent / "backups"
+    if not shop.exists():
+        if any(backups.glob("shop-*.db")):
+            # Starting again from pod.db would silently lose everything since.
+            raise RuntimeError(f"{shop} is missing. Copy the newest file from {backups} "
+                               "to that name to restore it.")
+        _copy_database(root / "pod.db", shop)
+    today = backups / f"shop-{date.today().isoformat()}.db"
+    if not today.exists():
+        _copy_database(shop, today)
+        for old in sorted(backups.glob("shop-*.db"))[:-BACKUPS_KEPT]:
+            old.unlink()
+    return shop
+
 
 def connect(path: str | Path = "pod.db", *, check_same_thread: bool = True) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path), check_same_thread=check_same_thread)
@@ -278,14 +329,33 @@ def insert_briefs(conn, briefs: list[DesignBriefRow]) -> list[str]:
 LINEAGE_FIELDS = (
     "brief_id", "prompt_text", "image_url", "printify_draft_url", "etsy_listing_url",
     "category", "etsy_title", "etsy_description", "etsy_tags_json",
-    "prompt_status", "image_status", "draft_status", "publish_status",
-    "ai_score", "ai_feedback", "generated_image_url",
+    "image_status", "draft_status", "ai_score", "ai_feedback", "generated_image_url",
+    "price_cents", "cost_cents", "mockup_urls_json",
+)
+
+# The two human checks. They can only be written through lineage_set_prompt_status
+# and lineage_set_publish_status, never through lineage_upsert.
+_CHECK_FIELDS = {"prompt_status", "publish_status"}
+
+# Everything the person sees at check 2. Changing any of it after approval sends
+# the product back to review, so what is published is what was approved.
+_PRODUCT_REVIEW_FIELDS = (
+    "image_url", "printify_draft_url", "etsy_title", "etsy_description",
+    "etsy_tags_json", "price_cents", "mockup_urls_json",
 )
 
 _PROMPT_STATUSES  = {"unreviewed", "approved", "rejected"}
 _IMAGE_STATUSES   = {"unreviewed", "approved", "rejected"}
 _DRAFT_STATUSES   = {"pending", "drafted", "published"}
 _PUBLISH_STATUSES = {"unreviewed", "approved", "rejected", "published"}
+
+ETSY_TITLE_MAX = 140
+ETSY_TAGS_MAX = 13
+ETSY_TAG_LEN_MAX = 20
+
+
+class ApprovalRequired(RuntimeError):
+    """An item was about to pass a human check without an approval."""
 
 
 def lineage_create(
@@ -312,12 +382,37 @@ def lineage_create(
     return lid
 
 
+def _lineage_row(conn, lineage_id: str) -> Optional[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM lineage WHERE lineage_id = ?", (lineage_id,)
+    ).fetchone()
+
+
 def lineage_upsert(conn, lineage_id: str, **fields: Any) -> None:
+    """Insert or update a lineage row.
+
+    Changing something a person already approved withdraws that approval: a new
+    prompt goes back to check 1 (until its image exists), and a changed product
+    goes back to check 2.
+    """
+    if _CHECK_FIELDS & fields.keys():
+        raise ValueError("set prompt_status / publish_status with their "
+                         "lineage_set_* helpers, not lineage_upsert")
     valid = {k: v for k, v in fields.items() if k in LINEAGE_FIELDS}
     now = _now()
-    existing = conn.execute(
-        "SELECT 1 FROM lineage WHERE lineage_id = ?", (lineage_id,)
-    ).fetchone()
+    existing = _lineage_row(conn, lineage_id)
+    if existing:
+        def changed(field: str) -> bool:
+            return field in valid and valid[field] != existing[field]
+
+        if changed("prompt_text") and not existing["image_url"]:
+            valid["generated_image_url"] = None  # made from the old prompt
+            conn.execute("DELETE FROM designs WHERE lineage_id = ?", (lineage_id,))
+            if existing["prompt_status"] == "approved":
+                valid["prompt_status"] = "unreviewed"
+        if (existing["publish_status"] == "approved"
+                and any(changed(f) for f in _PRODUCT_REVIEW_FIELDS)):
+            valid["publish_status"] = "unreviewed"
     if not existing:
         cols = ["lineage_id", "created_at", "last_updated_at", *valid.keys()]
         placeholders = ", ".join("?" * len(cols))
@@ -367,9 +462,60 @@ def lineage_set_draft_status(conn, lineage_id: str, status: str) -> None:
     conn.commit()
 
 
+def product_review_problems(row) -> list[str]:
+    """Reasons a finished product can't be approved at check 2 (empty = none)."""
+    problems = []
+    if row["prompt_status"] != "approved":
+        problems.append("The idea was not approved.")
+    if row["image_status"] == "rejected":
+        problems.append("The design was rejected.")
+    if row["draft_status"] != "drafted" or not row["printify_draft_url"]:
+        problems.append("There is no Printify draft.")
+    if not row["image_url"]:
+        problems.append("The design image is missing.")
+    if not json.loads(row["mockup_urls_json"] or "[]"):
+        problems.append("The Printify mockups are missing.")
+
+    title = (row["etsy_title"] or "").strip()
+    if not title:
+        problems.append("The title is missing.")
+    elif len(title) > ETSY_TITLE_MAX:
+        problems.append(f"The title has {len(title)} characters; Etsy allows {ETSY_TITLE_MAX}.")
+    if not (row["etsy_description"] or "").strip():
+        problems.append("The description is missing.")
+    tags = json.loads(row["etsy_tags_json"] or "[]")
+    if not tags:
+        problems.append("The tags are missing.")
+    elif len(tags) > ETSY_TAGS_MAX:
+        problems.append(f"There are {len(tags)} tags; Etsy allows {ETSY_TAGS_MAX}.")
+    too_long = [t for t in tags if len(t) > ETSY_TAG_LEN_MAX]
+    if too_long:
+        problems.append(f"Tags over {ETSY_TAG_LEN_MAX} characters: {', '.join(too_long)}.")
+    if not row["price_cents"] or row["price_cents"] <= 0:
+        problems.append("The price is missing.")
+    return problems
+
+
 def lineage_set_publish_status(conn, lineage_id: str, status: str) -> None:
+    """Record check 2, or that an approved product was published.
+
+    'approved' needs a complete product, 'published' needs an approval, and a
+    published product can't go back to review.
+    """
     if status not in _PUBLISH_STATUSES:
         raise ValueError(f"publish_status must be one of {_PUBLISH_STATUSES}, got {status!r}")
+    row = _lineage_row(conn, lineage_id)
+    if row is None:
+        raise ValueError(f"unknown lineage_id {lineage_id!r}")
+    current = row["publish_status"]
+    if current == "published" and status != "published":
+        raise ValueError("this product is already published")
+    if status == "approved":
+        problems = product_review_problems(row)
+        if problems:
+            raise ValueError("can't approve this product: " + " ".join(problems))
+    if status == "published" and current not in {"approved", "published"}:
+        raise ApprovalRequired(f"{lineage_id} was not approved at the final-product check")
     conn.execute(
         "UPDATE lineage SET publish_status = ?, last_updated_at = ? WHERE lineage_id = ?",
         (status, _now(), lineage_id),
@@ -377,42 +523,116 @@ def lineage_set_publish_status(conn, lineage_id: str, status: str) -> None:
     conn.commit()
 
 
+# Conditions shared by every stage behind a check.
+_IDEA_APPROVED = "prompt_status = 'approved' AND image_status != 'rejected'"
+_IN_CHECK_2 = (f"{_IDEA_APPROVED} AND draft_status = 'drafted' "
+               "AND printify_draft_url IS NOT NULL AND etsy_listing_url IS NULL")
+
+_STAGE_WHERE = {
+    "prompt_review":  "prompt_status = 'unreviewed'",
+    "image_gen":      "prompt_status = 'approved' AND image_url IS NULL",
+    "copy_gen":       f"{_IDEA_APPROVED} AND image_url IS NOT NULL AND etsy_title IS NULL",
+    "draft_create":   f"{_IDEA_APPROVED} AND image_url IS NOT NULL "
+                      "AND etsy_title IS NOT NULL AND printify_draft_url IS NULL",
+    "mockup_sync":    f"{_IN_CHECK_2} AND publish_status = 'unreviewed' "
+                      "AND (mockup_urls_json IS NULL OR price_cents IS NULL)",
+    "publish_review": f"{_IN_CHECK_2} AND publish_status = 'unreviewed'",
+    "publish":        f"{_IN_CHECK_2} AND publish_status = 'approved'",
+    "etsy_publish":   "draft_status = 'drafted' AND etsy_listing_url IS NULL",
+    "stats_sync":     "etsy_listing_url IS NOT NULL",
+}
+
+
 def lineage_pending_for_stage(conn, stage: str) -> list[sqlite3.Row]:
     """Return lineage rows that are ready for the next pipeline stage.
 
     stage values:
-      'prompt_review'  — prompt_status='unreviewed' (Streamlit Mon tab)
-      'image_gen'      — prompt_status='approved' AND image_url IS NULL (script 03)
-      'image_review'   — image_status='unreviewed' AND image_url IS NOT NULL (Wed tab)
-      'copy_gen'       — image_status='approved' AND etsy_title IS NULL (script 04)
-      'draft_create'   — etsy_title IS NOT NULL AND printify_draft_url IS NULL
-                         AND image_status='approved' (script 06)
-      'publish_review' — draft_status='drafted' AND publish_status='unreviewed'
-                         (Streamlit Publish tab — the Etsy-listing-fee cost gate)
-      'publish'        — publish_status='approved' AND draft_status='drafted'
-                         AND printify_draft_url IS NOT NULL (script 08)
-      'etsy_publish'   — draft_status='drafted' AND etsy_listing_url IS NULL
-                         (Streamlit Listings tab + script 07 auto-detect)
-      'stats_sync'     — etsy_listing_url IS NOT NULL (script 07)
+      'prompt_review'  — CHECK 1: ideas waiting for a person (dashboard)
+      'image_gen'      — approved at check 1, no image yet (script 03, paid)
+      'copy_gen'       — image exists and was not rejected, no copy yet (script 04)
+      'draft_create'   — copy exists, no Printify draft yet (script 06)
+      'mockup_sync'    — draft exists but its mockups or price aren't saved (script 06)
+      'publish_review' — CHECK 2: finished products waiting for a person (dashboard)
+      'publish'        — approved at both checks, not on Etsy yet (script 08)
+      'etsy_publish'   — drafted, Etsy URL unknown (script 07 auto-detect)
+      'stats_sync'     — Etsy URL known (script 07)
     """
-    where = {
-        "prompt_review":  "prompt_status = 'unreviewed'",
-        "image_gen":      "prompt_status = 'approved' AND image_url IS NULL",
-        "image_review":   "image_status = 'unreviewed' AND image_url IS NOT NULL",
-        "copy_gen":       "image_status = 'approved' AND etsy_title IS NULL",
-        "draft_create":   "etsy_title IS NOT NULL AND printify_draft_url IS NULL "
-                          "AND image_status = 'approved'",
-        "publish_review": "draft_status = 'drafted' AND publish_status = 'unreviewed'",
-        "publish":        "publish_status = 'approved' AND draft_status = 'drafted' "
-                          "AND printify_draft_url IS NOT NULL",
-        "etsy_publish":   "draft_status = 'drafted' AND etsy_listing_url IS NULL",
-        "stats_sync":     "etsy_listing_url IS NOT NULL",
-    }.get(stage)
+    where = _STAGE_WHERE.get(stage)
     if where is None:
         raise ValueError(f"unknown stage {stage!r}")
     return list(conn.execute(
         f"SELECT * FROM lineage WHERE {where} ORDER BY created_at"
     ))
+
+
+def lineage_assert_approved(conn, lineage_id: str, stage: str) -> sqlite3.Row:
+    """Re-read a row just before spending money ('image_gen') or publishing
+    ('publish') and return it. Raises ApprovalRequired if it is no longer cleared,
+    for example because someone rejected or edited it during the run."""
+    if stage not in {"image_gen", "publish"}:
+        raise ValueError(f"no human check guards stage {stage!r}")
+    row = conn.execute(
+        f"SELECT * FROM lineage WHERE lineage_id = ? AND {_STAGE_WHERE[stage]}",
+        (lineage_id,),
+    ).fetchone()
+    if row is None:
+        raise ApprovalRequired(f"{lineage_id} is not approved for {stage}")
+    return row
+
+
+def lineage_research_context(conn, lineage_id: str) -> Optional[sqlite3.Row]:
+    """The research behind an idea, for check 1. None when it has no brief."""
+    return conn.execute(
+        """
+        SELECT b.headline_text, b.visual_concept, b.target_buyer, b.saturation,
+               b.volume_signal, b.price_p25_usd, b.price_p75_usd,
+               c.differentiation_note, t.theme_name
+        FROM lineage l
+        JOIN design_briefs b ON b.brief_id = l.brief_id
+        JOIN concepts c ON c.concept_id = b.concept_id
+        JOIN themes t ON t.theme_id = c.theme_id
+        WHERE l.lineage_id = ?
+        """,
+        (lineage_id,),
+    ).fetchone()
+
+
+# ── product checks (src/quality) ──────────────────────────────────────────────
+
+def lineage_get(conn, lineage_id: str) -> Optional[sqlite3.Row]:
+    return conn.execute(
+        "SELECT l.*, b.headline_text AS brief_headline FROM lineage l "
+        "LEFT JOIN design_briefs b ON b.brief_id = l.brief_id WHERE l.lineage_id = ?",
+        (lineage_id,),
+    ).fetchone()
+
+
+def replace_product_checks(conn, lineage_id: str, content_hash: str,
+                           checks: list[tuple[str, str, str]]) -> None:
+    """Swap a product's stored results for new (code, severity, message) rows."""
+    now = _now()
+    with conn:
+        conn.execute("DELETE FROM product_checks WHERE lineage_id = ?", (lineage_id,))
+        conn.executemany(
+            "INSERT INTO product_checks(lineage_id, code, severity, message, content_hash, "
+            "checked_at) VALUES (?, ?, ?, ?, ?, ?)",
+            [(lineage_id, *c, content_hash, now) for c in checks],
+        )
+
+
+def product_checks(conn, lineage_id: str) -> list[sqlite3.Row]:
+    return list(conn.execute(
+        "SELECT * FROM product_checks WHERE lineage_id = ? ORDER BY code", (lineage_id,)
+    ))
+
+
+def lineage_unpublished_products(conn) -> list[str]:
+    """Products with a design and finished copy that are not live yet."""
+    return [r["lineage_id"] for r in conn.execute(
+        f"SELECT lineage_id FROM lineage WHERE {_IDEA_APPROVED} "
+        "AND image_url IS NOT NULL AND etsy_title IS NOT NULL AND etsy_listing_url IS NULL "
+        "AND publish_status IN ('unreviewed', 'approved') ORDER BY created_at"
+    )]
 
 
 # ── listing_stats ─────────────────────────────────────────────────────────────
@@ -470,7 +690,7 @@ def get_top_performers(conn, weeks: int = 4, limit: int = 8) -> list[dict]:
 
 def load_rejection_signal(conn, weeks: int = 4) -> dict:
     """Aggregate human/AI rejections so generation stages can steer away
-    from directions that keep getting rejected at the prompt or image gate.
+    from directions that keep getting rejected at check 1, by the image screen, or at check 2.
 
     Rejections accumulate before the first listing ever ships, so this is
     available even during a cold start (unlike listing_stats).
@@ -481,12 +701,13 @@ def load_rejection_signal(conn, weeks: int = 4) -> dict:
         """
         SELECT COALESCE(category, '?') AS category,
                SUM(CASE WHEN prompt_status = 'rejected' THEN 1 ELSE 0 END) AS prompts_rejected,
-               SUM(CASE WHEN image_status  = 'rejected' THEN 1 ELSE 0 END) AS images_rejected
+               SUM(CASE WHEN image_status  = 'rejected' THEN 1 ELSE 0 END) AS images_rejected,
+               SUM(CASE WHEN publish_status = 'rejected' THEN 1 ELSE 0 END) AS products_rejected
         FROM lineage
-        WHERE (prompt_status = 'rejected' OR image_status = 'rejected')
+        WHERE 'rejected' IN (prompt_status, image_status, publish_status)
           AND last_updated_at >= datetime('now', ?)
         GROUP BY COALESCE(category, '?')
-        ORDER BY prompts_rejected + images_rejected DESC
+        ORDER BY prompts_rejected + images_rejected + products_rejected DESC
         """,
         (cutoff,),
     ).fetchall()
@@ -494,9 +715,11 @@ def load_rejection_signal(conn, weeks: int = 4) -> dict:
     samples = conn.execute(
         """
         SELECT category, prompt_text, ai_feedback,
-               CASE WHEN prompt_status = 'rejected' THEN 'prompt' ELSE 'image' END AS rejected_at
+               CASE WHEN prompt_status = 'rejected' THEN 'prompt'
+                    WHEN image_status = 'rejected' THEN 'image'
+                    ELSE 'product' END AS rejected_at
         FROM lineage
-        WHERE (prompt_status = 'rejected' OR image_status = 'rejected')
+        WHERE 'rejected' IN (prompt_status, image_status, publish_status)
           AND prompt_text IS NOT NULL
           AND last_updated_at >= datetime('now', ?)
         ORDER BY last_updated_at DESC
@@ -509,7 +732,8 @@ def load_rejection_signal(conn, weeks: int = 4) -> dict:
         "rejected_by_category": [
             {"category": r["category"],
              "prompts_rejected": r["prompts_rejected"],
-             "images_rejected": r["images_rejected"]}
+             "images_rejected": r["images_rejected"],
+             "products_rejected": r["products_rejected"]}
             for r in by_category
         ],
         "recent_rejected_prompts": [
@@ -520,15 +744,31 @@ def load_rejection_signal(conn, weeks: int = 4) -> dict:
     }
 
 
-def load_feedback_signal(conn, weeks: int = 4) -> dict:
+def _recent_themes(conn) -> list[dict]:
+    rows = conn.execute(
+        """
+        SELECT DISTINCT theme_name, cultural_tension, run_id
+        FROM themes
+        WHERE created_at >= datetime('now', '-56 days')
+        ORDER BY created_at DESC
+        """
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def load_feedback_signal(conn, weeks: int = 4, *, use_etsy_stats: bool = True) -> dict:
     """Return the feedback dict consumed by themes.generate_themes.
+
+    With use_etsy_stats=False it holds only the shop's own history: rejections
+    and recent themes, with nothing that came from Etsy views or favorites.
 
     Cold-start sentinel when listing_stats is empty. Rejection data is
     included in both branches — approval-gate rejections exist long before
     the first published listing produces stats.
     """
     rejection_signal = load_rejection_signal(conn, weeks=weeks)
-    has_stats = conn.execute("SELECT 1 FROM listing_stats LIMIT 1").fetchone()
+    has_stats = use_etsy_stats and conn.execute(
+        "SELECT 1 FROM listing_stats LIMIT 1").fetchone()
     if not has_stats:
         return {
             "is_cold_start": True,
@@ -536,7 +776,7 @@ def load_feedback_signal(conn, weeks: int = 4) -> dict:
             "top_winning_briefs": [],
             "underrepresented_categories": [],
             "winning_style_tags": [],
-            "recently_explored_themes": [],
+            "recently_explored_themes": _recent_themes(conn),
             "rejection_signal": rejection_signal,
         }
 
@@ -612,15 +852,6 @@ def load_feedback_signal(conn, weeks: int = 4) -> dict:
         """
     ).fetchall()
 
-    recent_themes = conn.execute(
-        """
-        SELECT DISTINCT theme_name, cultural_tension, run_id
-        FROM themes
-        WHERE created_at >= datetime('now', '-56 days')
-        ORDER BY created_at DESC
-        """
-    ).fetchall()
-
     return {
         "is_cold_start": False,
         "weeks_analyzed": weeks,
@@ -633,10 +864,6 @@ def load_feedback_signal(conn, weeks: int = 4) -> dict:
              "avg_favorites_delta": float(r["avg_favorites_delta"])}
             for r in tag_rows
         ],
-        "recently_explored_themes": [
-            {"theme_name": r["theme_name"], "cultural_tension": r["cultural_tension"],
-             "run_id": r["run_id"]}
-            for r in recent_themes
-        ],
+        "recently_explored_themes": _recent_themes(conn),
         "rejection_signal": rejection_signal,
     }

@@ -13,7 +13,7 @@ Usage:
   python scripts/test_pipeline.py validate <N>     # check inputs for step N (01,02,03,04,06,07,08)
   python scripts/test_pipeline.py dry-run 01       # preview keyword generation
   python scripts/test_pipeline.py dry-run 02       # preview 1 prompt per category
-  python scripts/test_pipeline.py dry-run 04       # preview copy for first image_status='approved' lineage row
+  python scripts/test_pipeline.py dry-run 04       # preview copy for first design waiting for copy
 """
 
 import json
@@ -27,9 +27,10 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.config import research_uses_etsy  # noqa: E402
+
 load_dotenv()
 
-DB_PATH_DEFAULT = str(PROJECT_ROOT / "pod.db")
 
 
 # ── display helpers ─────────────────────────────────────────────────────────────
@@ -51,7 +52,7 @@ def blank():   print()
 
 def _open_db():
     from src import db as _db
-    db_path = Path(os.environ.get("POD_DB_PATH") or DB_PATH_DEFAULT)
+    db_path = _db.shop_path()
     conn = _db.connect(db_path)
     _db.run_migrations(conn)
     return conn, _db, db_path
@@ -136,7 +137,7 @@ def inspect_all_files():
 
 def pipeline_state():
     section("POD.DB PIPELINE STATE")
-    conn, _, db_path = _open_db()
+    conn, _db, db_path = _open_db()
     info(f"Path: {db_path}")
     blank()
 
@@ -144,11 +145,10 @@ def pipeline_state():
         "Prompts unreviewed":  conn.execute("SELECT COUNT(*) c FROM lineage WHERE prompt_status='unreviewed'").fetchone()["c"],
         "Prompts approved":    conn.execute("SELECT COUNT(*) c FROM lineage WHERE prompt_status='approved' AND image_url IS NULL").fetchone()["c"],
         "Prompts rejected":    conn.execute("SELECT COUNT(*) c FROM lineage WHERE prompt_status='rejected'").fetchone()["c"],
-        "Images unreviewed":   conn.execute("SELECT COUNT(*) c FROM lineage WHERE image_status='unreviewed' AND image_url IS NOT NULL").fetchone()["c"],
-        "Images approved":     conn.execute("SELECT COUNT(*) c FROM lineage WHERE image_status='approved' AND etsy_title IS NULL").fetchone()["c"],
+        "Images awaiting copy": len(_db.lineage_pending_for_stage(conn, "copy_gen")),
         "Images rejected":     conn.execute("SELECT COUNT(*) c FROM lineage WHERE image_status='rejected'").fetchone()["c"],
         "Copy generated":      conn.execute("SELECT COUNT(*) c FROM lineage WHERE etsy_title IS NOT NULL AND printify_draft_url IS NULL").fetchone()["c"],
-        "Awaiting publish OK":  conn.execute("SELECT COUNT(*) c FROM lineage WHERE draft_status='drafted' AND publish_status='unreviewed'").fetchone()["c"],
+        "Awaiting check 2":     len(_db.lineage_pending_for_stage(conn, "publish_review")),
         "Publish approved":     conn.execute("SELECT COUNT(*) c FROM lineage WHERE publish_status='approved' AND draft_status='drafted'").fetchone()["c"],
         "Drafted (no Etsy URL)": conn.execute("SELECT COUNT(*) c FROM lineage WHERE draft_status='drafted' AND etsy_listing_url IS NULL").fetchone()["c"],
         "Published":           conn.execute("SELECT COUNT(*) c FROM lineage WHERE draft_status='published'").fetchone()["c"],
@@ -166,10 +166,8 @@ def pipeline_state():
     blank()
     if counts["Prompts unreviewed"]:
         warn(f"{counts['Prompts unreviewed']} prompts awaiting approval — open `streamlit run scripts/approve_app.py`")
-    if counts["Images unreviewed"]:
-        warn(f"{counts['Images unreviewed']} images awaiting approval — open the local app")
-    if counts["Awaiting publish OK"]:
-        warn(f"{counts['Awaiting publish OK']} drafts awaiting publish approval — open the local app's Publish tab")
+    if counts["Awaiting check 2"]:
+        warn(f"{counts['Awaiting check 2']} finished products awaiting check 2 — open the dashboard")
     if counts["Publish approved"]:
         warn(f"{counts['Publish approved']} drafts approved — run 08_publish_etsy.py (or wait for Friday's workflow)")
 
@@ -195,8 +193,11 @@ def validate_step(step: str):
         ok("No file inputs required — generates from hardcoded seed themes")
         blank()
         _env_check("GEMINI_API_KEY")
-        _env_check("ETSY_API_KEY", required=False)
-        _env_check("ETSY_SHARED_SECRET", required=False)
+        if research_uses_etsy():
+            _env_check("ETSY_API_KEY")
+            _env_check("ETSY_SHARED_SECRET")
+        else:
+            ok("Etsy data is off (RESEARCH_USE_ETSY), so no Etsy keys are needed")
         return
 
     if step == "02":
@@ -216,13 +217,13 @@ def validate_step(step: str):
     if step == "03":
         n = len(_db.lineage_pending_for_stage(conn, "image_gen"))
         if n: ok(f"{n} lineage rows ready for image generation")
-        else: fail("0 rows with prompt_status='approved' and no image — approve prompts in the local app")
+        else: fail("0 rows with prompt_status='approved' and no image — approve ideas in the dashboard")
         blank()
         _env_check("FAL_KEY"); _env_check("IMGBB_API_KEY")
     elif step == "04":
         n = len(_db.lineage_pending_for_stage(conn, "copy_gen"))
         if n: ok(f"{n} lineage rows ready for copy generation")
-        else: fail("0 rows with image_status='approved' and no copy — approve images in the local app")
+        else: fail("0 generated images waiting for copy — run 03 first")
         blank()
         _env_check("GEMINI_API_KEY")
     elif step == "06":
@@ -245,7 +246,7 @@ def validate_step(step: str):
         n = len(_db.lineage_pending_for_stage(conn, "publish"))
         m = len(_db.lineage_pending_for_stage(conn, "publish_review"))
         if n: ok(f"{n} approved draft(s) ready to publish to Etsy")
-        else: warn(f"0 publish-approved rows ({m} awaiting approval in the local app's Publish tab)")
+        else: warn(f"0 publish-approved rows ({m} awaiting approval in dashboard check 2)")
         blank()
         _env_check("PRINTIFY_API_KEY"); _env_check("PRINTIFY_SHOP_ID")
     else:
@@ -263,6 +264,7 @@ def dry_run_01():
     import random
     from google import genai as _genai
     from src.gemini_client import generate_json
+    from src.models import model_for
     from src.etsy_factory import get_etsy_client
 
     api_key = os.environ.get("GEMINI_API_KEY", "")
@@ -285,11 +287,15 @@ Examples: {json.dumps(random.sample(SEED_THEMES, 4))}
 Return ONLY a JSON array of 5 theme name strings."""
 
     info("Calling Gemini for sample themes...")
-    themes = generate_json(gemini, prompt)
+    themes = generate_json(gemini, prompt, model=model_for("research"))
     blank()
     ok(f"Gemini returned {len(themes)} sample themes")
     for t in themes:
         info(f"  [theme]  {t}")
+
+    if not research_uses_etsy():
+        info("Etsy data is off (RESEARCH_USE_ETSY) — no listing preview")
+        return
 
     etsy_key = os.environ.get("ETSY_API_KEY", "")
     if not etsy_key:
@@ -315,6 +321,7 @@ def dry_run_02():
 
     from google import genai as _genai
     from src.gemini_client import generate_json
+    from src.models import model_for
 
     api_key = os.environ.get("GEMINI_API_KEY", "")
     if not api_key:
@@ -345,7 +352,7 @@ Must include: a specific joke or relatable moment, the shirt slogan in quotes, a
 (flat vector, bold typography, two colors, screen print ready, pure white background).
 
 Return ONLY a JSON string (a single string, not an array)."""
-        result = generate_json(gemini, prompt)
+        result = generate_json(gemini, prompt, model=model_for("prompts"))
         if isinstance(result, list):
             result = result[0]
         print(f"     \033[1m[{category}]\033[0m")
@@ -358,6 +365,7 @@ def dry_run_04():
 
     from google import genai as _genai
     from src.gemini_client import generate_json
+    from src.models import model_for
 
     api_key = os.environ.get("GEMINI_API_KEY", "")
     if not api_key:
@@ -367,13 +375,13 @@ def dry_run_04():
     conn, _db, _ = _open_db()
     pending = _db.lineage_pending_for_stage(conn, "copy_gen")
     if not pending:
-        # Fall back to any image-approved row (even if copy already done)
+        # Fall back to any row with an image (even if copy already done)
         pending = list(conn.execute(
-            "SELECT * FROM lineage WHERE image_status='approved' "
+            "SELECT * FROM lineage WHERE image_url IS NOT NULL AND image_status != 'rejected' "
             "ORDER BY last_updated_at DESC LIMIT 1"
         ))
     if not pending:
-        fail("No image-approved lineage rows found — approve some images in the local app first")
+        fail("No designs with an image found — run 03 first")
         conn.close()
         return
 
@@ -398,7 +406,7 @@ Write Etsy product copy. Return a JSON object with exactly these keys:
 
 Return ONLY valid JSON, no explanation, no markdown."""
     info("Calling Gemini...")
-    data = generate_json(gemini, gemini_prompt)
+    data = generate_json(gemini, gemini_prompt, model=model_for("copy"))
 
     blank()
     ok(f"Title  ({len(data.get('title', ''))} chars):")

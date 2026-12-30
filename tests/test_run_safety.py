@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -12,6 +13,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import requests
+from PIL import Image
 
 from src import db, etsy_auth
 from src.etsy_client import EtsyAuthError, EtsyClient
@@ -115,10 +117,11 @@ def test_failed_search_is_not_stored_as_an_empty_one(conn):
     assert errors == ["RuntimeError: Etsy is down", None]
 
 
-def test_research_without_etsy_key_fails_before_calling_gemini(tmp_path):
+def test_etsy_research_without_key_fails_before_calling_gemini(tmp_path):
     p = subprocess.run([sys.executable, ROOT / "scripts" / "01_research.py",
                         "--db-path", str(tmp_path / "x.db")],
-                       cwd=tmp_path, capture_output=True, text=True, env=os.environ.copy())
+                       cwd=tmp_path, capture_output=True, text=True,
+                       env={**os.environ, "RESEARCH_USE_ETSY": "1"})
     assert p.returncode == 1
     assert "ETSY_API_KEY is not set" in p.stderr
 
@@ -210,6 +213,20 @@ def test_failed_upload_resumes_without_paying_twice(conn, images, monkeypatch, c
     assert row(conn, lid)["image_url"] == "https://ibb.test/a.png"
 
 
+def test_uploads_the_print_file(conn, images, monkeypatch, tmp_path):
+    script = load_script("03_generate_images.py")
+    source = tmp_path / "a.png"
+    source.write_bytes(b"design")
+    monkeypatch.setattr(script, "prepare", lambda data: data + b" ready")
+    assert script.make_print_file(source).read_bytes() == b"design ready"
+    assert source.read_bytes() == b"design"  # the paid original stays
+
+    def refuse(_):
+        raise script.CannotPrepare("dark background")
+    monkeypatch.setattr(script, "prepare", refuse)
+    assert script.make_print_file(source) == source
+
+
 def test_one_bad_prompt_does_not_stop_the_rest(conn, images, monkeypatch):
     ids = approved(conn, 3)
     run = images.fal_client.run
@@ -249,37 +266,12 @@ def test_expired_image_is_generated_again_next_run(conn, images, monkeypatch):
 @pytest.mark.parametrize("score, status", [(2, "rejected"), (9, "unreviewed")])
 def test_quality_screen(conn, images, monkeypatch, score, status):
     (lid,) = approved(conn, 1)
+    design = response(200)
+    out = io.BytesIO()
+    Image.new("RGBA", (64, 64)).save(out, "PNG")
+    design._content = out.getvalue()
+    monkeypatch.setattr(images.requests, "get", lambda url, **k: design)
     monkeypatch.setenv("GEMINI_API_KEY", "g")
     monkeypatch.setattr(images, "generate_json", lambda *a, **k: {"score": score, "issues": ["x"]})
     images.main()
     assert (row(conn, lid)["image_status"], row(conn, lid)["ai_score"]) == (status, score)
-
-
-# ── workflow state saving ─────────────────────────────────────────────────────
-
-def test_save_state_pushes_rows_still_in_the_wal(tmp_path):
-    def git(*a, cwd):
-        return subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, text=True).stdout
-
-    git("init", "-q", "--bare", "-b", "master", "remote.git", cwd=tmp_path)
-    git("clone", "-q", "remote.git", "work", cwd=tmp_path)
-    work = tmp_path / "work"
-    git("checkout", "-q", "-B", "master", cwd=work)
-    git("config", "push.default", "current", cwd=work)
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    (bin_dir / "python").symlink_to(sys.executable)
-    # A killed run: the row is committed to the WAL, and no connection closes cleanly.
-    subprocess.run([sys.executable, "-c",
-                    "import os, sqlite3; c = sqlite3.connect('pod.db');"
-                    "c.execute('PRAGMA journal_mode=WAL'); c.execute('CREATE TABLE t(x)');"
-                    "c.execute('INSERT INTO t VALUES (7)'); c.commit(); os._exit(1)"], cwd=work)
-    assert (work / "pod.db-wal").stat().st_size > 0
-    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
-    subprocess.run([ROOT / ".github/scripts/save_state.sh", "auto: test", "pod.db", "missing.json"],
-                   cwd=work, check=True, env=env, capture_output=True)
-    git("clone", "-q", "remote.git", "check", cwd=tmp_path)
-    import sqlite3
-    c = sqlite3.connect(tmp_path / "check" / "pod.db")
-    assert c.execute("SELECT x FROM t").fetchall() == [(7,)]
-    c.close()

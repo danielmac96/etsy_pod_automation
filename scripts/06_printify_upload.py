@@ -1,13 +1,15 @@
 """Create Printify product drafts — complete Etsy-ready listings.
 
 Each draft carries the full AI-generated Etsy copy (title, description,
-13 SEO tags) plus the configured variant grid, so approving in the Publish
-tab is the only step left before the listing goes live on Etsy.
+13 SEO tags) plus the configured variant grid. Its mockups, price and cost
+are saved to pod.db for the final-product check in the dashboard. Nothing is
+published here.
 
 Product economics are user-defined via env (see .env.example):
   PRINTIFY_BLUEPRINT_ID / PRINTIFY_PRINT_PROVIDER_ID — catalog choice
   POD_PRICE_CENTS                                    — retail price per variant
-  POD_VARIANT_COLORS / POD_VARIANT_SIZES             — the enabled color × size grid
+  POD_VARIANT_COLORS / POD_VARIANT_SIZES             — the enabled color × size grid;
+                                                       a design skips colors it can't be seen on
   POD_PRINT_SCALE                                    — front print-area scale (0–1)
 """
 import json
@@ -23,12 +25,13 @@ PROJECT_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 from src import db
 from src import printify
+from src.print_prep import readable_colors
 
 load_dotenv()
 
 PRINTIFY_KEY = os.environ["PRINTIFY_API_KEY"]
 SHOP_ID = os.environ["PRINTIFY_SHOP_ID"]
-DB_PATH = os.environ.get("POD_DB_PATH", "pod.db")
+DB_PATH = db.shop_path()
 
 BLUEPRINT_ID = int(os.environ.get("PRINTIFY_BLUEPRINT_ID", "6"))            # Gildan 5000
 PRINT_PROVIDER_ID = int(os.environ.get("PRINTIFY_PRINT_PROVIDER_ID", "99")) # Printify Choice
@@ -41,6 +44,35 @@ pfy_headers = printify.headers(PRINTIFY_KEY)
 
 conn = db.connect(DB_PATH)
 db.run_migrations(conn)
+
+
+def save_review_fields(lineage_id: str, product: dict, **extra) -> None:
+    """Store what check 2 shows. Mockups can lag behind the product, so fetch it
+    again once; the mockup_sync pass below retries on the next run."""
+    fields = printify.product_review_fields(product)
+    if "mockup_urls_json" not in fields:
+        try:
+            product = printify.get_product(PRINTIFY_KEY, SHOP_ID, product["id"])
+            fields = printify.product_review_fields(product)
+        except requests.RequestException as e:
+            print(f"Could not load mockups for {lineage_id[:8]}: {e}")
+    db.lineage_upsert(conn, lineage_id, **fields, **extra)
+
+
+# Drafts whose mockups or price were never saved, before any new drafts.
+for row in db.lineage_pending_for_stage(conn, "mockup_sync"):
+    product_id = printify.extract_product_id(row["printify_draft_url"])
+    if not product_id:
+        continue
+    try:
+        product = printify.get_product(PRINTIFY_KEY, SHOP_ID, product_id)
+    except requests.RequestException as e:
+        print(f"Could not load mockups for {row['lineage_id'][:8]}: {e}")
+        continue
+    fields = printify.product_review_fields(product)
+    if row["price_cents"]:
+        fields.pop("price_cents", None)  # keep a price edited in the dashboard
+    db.lineage_upsert(conn, row["lineage_id"], **fields)
 
 candidates = db.lineage_pending_for_stage(conn, "draft_create")
 
@@ -83,6 +115,20 @@ for row in candidates:
         print(f"Skip {lineage_id[:8]}: missing image_url")
         continue
 
+    try:
+        image = requests.get(img_url, timeout=60)
+        image.raise_for_status()
+        colors = readable_colors(image.content, VARIANT_COLORS)
+    except (requests.RequestException, OSError) as e:
+        print(f"::warning::Skip {lineage_id[:8]}: design could not be read ({type(e).__name__})")
+        continue
+    variants = printify.select_variants(
+        all_variants, colors=colors, sizes=VARIANT_SIZES, price_cents=PRICE_CENTS)
+    if not variants:
+        print(f"::warning::Skip {lineage_id[:8]}: the design can't be seen on any of "
+              f"{', '.join(VARIANT_COLORS)}")
+        continue
+
     safe_name = "".join(c if c.isalnum() or c in " -_" else "_" for c in etsy_title)[:80]
 
     img_upload = requests.post(
@@ -106,7 +152,7 @@ for row in candidates:
         tags=etsy_tags,
         blueprint_id=BLUEPRINT_ID,
         print_provider_id=PRINT_PROVIDER_ID,
-        variants=enabled_variants,
+        variants=variants,
         image_id=printify_image_id,
         print_scale=PRINT_SCALE,
     )
@@ -127,8 +173,13 @@ for row in candidates:
 
     draft_url = f"https://printify.com/app/shop/{SHOP_ID}/products/{pid}/edit"
 
+    # Save the draft link first, so a later failure can't create it twice.
     db.lineage_upsert(conn, lineage_id, printify_draft_url=draft_url)
     db.lineage_set_draft_status(conn, lineage_id, "drafted")
+    save_review_fields(
+        lineage_id, product,
+        etsy_tags_json=json.dumps(printify.sanitize_etsy_tags(etsy_tags)),
+    )
     drafts_created += 1
     draft_items.append({
         "lineage_id": lineage_id,
@@ -144,10 +195,9 @@ with open("notify_context.json", "w") as f:
         "count": drafts_created,
         "stage": "drafts",
         "detail": (
-            f"{drafts_created} Etsy-ready Printify draft(s) created from {len(candidates)} "
-            f"approved design(s) — title, description, and tags all set. "
-            f"Approve them in the app's Publish tab and they'll be listed on Etsy "
-            f"automatically. Sunday's stats sync will auto-detect Etsy URLs by title."
+            f"{drafts_created} finished product(s) from {len(candidates)} design(s) "
+            f"are waiting for your final check. Nothing is published to Etsy until "
+            f"you approve it."
         ),
         "items": draft_items,
     }, f)
