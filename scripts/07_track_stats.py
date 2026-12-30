@@ -11,8 +11,10 @@ Two passes against pod.db:
      computed automatically by db.record_stats().
 
 Requires OAuth access token with scope listings_r — set ETSY_API_KEY (the
-keystring), ETSY_ACCESS_TOKEN (Bearer token), and ETSY_SHOP_ID (your numeric
-shop id, not the URL slug).
+keystring), ETSY_SHARED_SECRET, ETSY_REFRESH_TOKEN (or a short-lived
+ETSY_ACCESS_TOKEN), and ETSY_SHOP_ID (your numeric shop id, not the URL slug).
+
+Exits non-zero when Etsy could not be read, after saving what did work.
 """
 from __future__ import annotations
 
@@ -28,7 +30,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 from src import db
-from src.etsy_auth import get_access_token
+from src.etsy_auth import api_key_header, get_access_token
 
 load_dotenv()
 
@@ -42,10 +44,16 @@ ETSY_BASE = "https://openapi.etsy.com/v3/application"
 
 
 def _headers() -> dict:
-    h = {"x-api-key": ETSY_KEY}
+    h = {"x-api-key": api_key_header()}
     if ETSY_TOKEN:
         h["Authorization"] = f"Bearer {ETSY_TOKEN}"
     return h
+
+
+def describe_error(e: requests.RequestException) -> str:
+    if e.response is not None:
+        return f"{e.response.status_code} {e.response.text[:300]}"
+    return f"{type(e).__name__}: {e}"
 
 
 def _normalize(title: str) -> str:
@@ -106,16 +114,15 @@ def _build_listing_url(listing: dict) -> str:
 
 
 def auto_detect_etsy_urls(conn, shop_id: str) -> int:
-    """Match Drafted rows missing an Etsy URL to live shop listings by title."""
+    """Match Drafted rows missing an Etsy URL to live shop listings by title.
+
+    Raises requests.RequestException when the shop cannot be read.
+    """
     pending = db.lineage_pending_for_stage(conn, "etsy_publish")
     if not pending:
         return 0
     print(f"\n--- Auto-detect: {len(pending)} draft(s) awaiting an Etsy URL ---")
-    try:
-        active = fetch_active_shop_listings(shop_id)
-    except requests.HTTPError as e:
-        print(f"Etsy shop listings query failed: {e.response.status_code} {e.response.text}")
-        return 0
+    active = fetch_active_shop_listings(shop_id)
     print(f"  Etsy reports {len(active)} active listings in shop {shop_id}")
 
     by_title: dict[str, dict] = {}
@@ -143,34 +150,40 @@ def auto_detect_etsy_urls(conn, shop_id: str) -> int:
     return matched
 
 
-def sync_stats(conn) -> int:
-    """Snapshot views/favorites for every published lineage row."""
+def sync_stats(conn) -> tuple[int, int]:
+    """Snapshot views/favorites for every published row. Returns (synced, failed)."""
     rows = db.lineage_pending_for_stage(conn, "stats_sync")
     if not rows:
         print("\nNo published listings to sync.")
-        return 0
+        return 0, 0
     print(f"\n--- Stats sync: {len(rows)} listing(s) ---")
-    synced = 0
+    synced = failed = 0
     for row in rows:
         lid = row["lineage_id"]
         listing_url = row["etsy_listing_url"]
         listing_id = extract_listing_id(listing_url or "")
         if not listing_id:
             print(f"Skip {lid[:8]}: could not parse listing id from {listing_url!r}")
+            failed += 1
             continue
         try:
             stats = fetch_listing_stats(listing_id)
-        except requests.HTTPError as e:
-            print(f"Etsy API error for {listing_id}: {e.response.status_code} {e.response.text}")
+        except requests.RequestException as e:
+            print(f"Etsy API error for {listing_id}: {describe_error(e)}")
+            failed += 1
             continue
         new_views = int(stats.get("views") or 0)
         new_favs = int(stats.get("num_favorers") or 0)
-        deltas = db.record_stats(conn, lid, new_views, new_favs)
+        snapshot_id = db.record_stats(conn, lid, new_views, new_favs)
+        deltas = dict(conn.execute(
+            "SELECT views_delta, favorites_delta FROM listing_stats WHERE snapshot_id = ?",
+            (snapshot_id,),
+        ).fetchone())
         vd = deltas.get("views_delta") if deltas.get("views_delta") is not None else "n/a"
         fd = deltas.get("favorites_delta") if deltas.get("favorites_delta") is not None else "n/a"
         print(f"Listing {listing_id}: views={new_views} (delta {vd}), favs={new_favs} (delta {fd})")
         synced += 1
-    return synced
+    return synced, failed
 
 
 def main() -> None:
@@ -183,15 +196,24 @@ def main() -> None:
     conn = db.connect(DB_PATH)
     db.run_migrations(conn)
 
+    problems: list[str] = []
     if ETSY_SHOP_ID:
-        auto_detect_etsy_urls(conn, ETSY_SHOP_ID)
+        try:
+            auto_detect_etsy_urls(conn, ETSY_SHOP_ID)
+        except requests.RequestException as e:
+            print(f"Etsy shop listings query failed: {describe_error(e)}")
+            problems.append("could not read the shop's listings")
     else:
         print("ETSY_SHOP_ID not set — skipping Etsy URL auto-detect. Set it to "
               "have new listings discovered automatically by title.")
 
-    sync_stats(conn)
+    _synced, failed = sync_stats(conn)
+    if failed:
+        problems.append(f"{failed} listing(s) could not be synced")
 
     conn.close()
+    if problems:
+        raise SystemExit("Stats sync incomplete: " + "; ".join(problems))
 
 
 if __name__ == "__main__":

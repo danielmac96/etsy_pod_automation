@@ -17,7 +17,6 @@ import json
 import os
 import random
 import sys
-import uuid
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
@@ -38,6 +37,7 @@ from src.research import concepts as concept_mod
 from src.research import probes as probe_mod
 from src.research import synthesis as synth_mod
 from src.research import themes as theme_mod
+from src.etsy_client import EtsyAuthError
 from src.etsy_factory import get_etsy_client
 from src.research.feedback import format_feedback_for_gemini
 from src.research.mining import mine_theme
@@ -81,6 +81,11 @@ args = parser.parse_args()
 if args.seed is not None:
     random.seed(args.seed)
 
+# Without Etsy data the run always ends with no concepts, so stop before
+# spending Gemini calls on it.
+if not (args.dry_run or os.environ.get("ETSY_API_KEY") or os.environ.get("ETSY_USE_MCP") == "1"):
+    sys.exit("[!] ETSY_API_KEY is not set. Research needs Etsy search results.")
+
 # ── setup ─────────────────────────────────────────────────────────────────────
 run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 run_dir = Path("runs") / run_id
@@ -93,7 +98,6 @@ db.run_migrations(conn)
 gemini_client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
 gen_fn = partial(generate_json, gemini_client, model="gemini-2.5-flash")
 
-etsy_available = bool(os.environ.get("ETSY_API_KEY"))
 etsy = get_etsy_client(cache_dir=run_dir / "etsy_cache", rps=5.0)
 
 
@@ -173,40 +177,41 @@ _log("02_themes", [vars(t) for t in themes])
 print(f"[03] Generating + running probes for {len(themes_kept)} unique themes…")
 theme_listings: dict[str, list] = {}
 probe_count = 0
+probe_errors: list[str] = []
 for theme in themes_kept:
     probes = probe_mod.generate_probes(gen_fn=gen_fn, theme=theme)
     if not probes:
         theme_listings[theme.theme_id] = []
         continue
-    if not etsy_available and not args.dry_run:
-        print(f"    [skip] no ETSY_API_KEY — theme {theme.theme_name!r} has no listings")
-        for p in probes:
-            for sort_on in ("score", "created"):
-                pid = str(uuid.uuid4())
-                db.insert_probe(conn, db.EtsyProbe(
-                    probe_id=pid, theme_id=theme.theme_id, query=p["query"],
-                    intent=p.get("intent") or "broad", sort_on=sort_on,
-                    listings_returned=0, cache_hit=False,
-                ))
-        theme_listings[theme.theme_id] = []
-        continue
-    rows_per_probe = probe_mod.run_probes(
-        etsy_client=etsy, theme=theme, probes=probes,
-        listings_per_probe=args.listings_per_probe,
-    )
+    try:
+        rows_per_probe = probe_mod.run_probes(
+            etsy_client=etsy, theme=theme, probes=probes,
+            listings_per_probe=args.listings_per_probe,
+        )
+    except EtsyAuthError as e:
+        db.finish_run(conn, run_id)
+        conn.close()
+        sys.exit(f"[!] {e}")
     for probe_row, rows in rows_per_probe:
         db.insert_probe(conn, probe_row)
         if rows:
             db.insert_listings(conn, rows)
         probe_count += 1
+        if probe_row.error:
+            probe_errors.append(probe_row.error)
         print(f"    [{theme.theme_name[:28]:28s}] "
               f"{probe_row.intent:6s} sort={probe_row.sort_on:7s} "
-              f"q={probe_row.query!r:30s} → {probe_row.listings_returned} "
+              f"q={probe_row.query!r:30s} → "
+              f"{'FAILED' if probe_row.error else probe_row.listings_returned} "
               f"{'(cache)' if probe_row.cache_hit else ''}")
     probe_mod.write_raw_responses(rows_per_probe, raw_dir)
     theme_listings[theme.theme_id] = probe_mod.deduplicate_listings(rows_per_probe)
 
-print(f"    fired {probe_count} probes total")
+print(f"    fired {probe_count} probes total, {len(probe_errors)} failed")
+if probe_errors and len(probe_errors) == probe_count:
+    db.finish_run(conn, run_id)
+    conn.close()
+    sys.exit(f"[!] Every Etsy search failed. First error: {probe_errors[0]}")
 
 # ── 5. Mining ─────────────────────────────────────────────────────────────────
 print("[04] Mining theme landscapes…")
@@ -317,7 +322,7 @@ summary_lines = [
     f"- cold_start: **{signal.get('is_cold_start')}**",
     f"- themes generated: {len(themes)} (kept unique: {len(themes_kept)}, "
     f"dropped near-dups: {len(dropped)})",
-    f"- probes fired: {probe_count}",
+    f"- probes fired: {probe_count} ({len(probe_errors)} failed)",
     f"- concepts extracted: {len(all_concepts)}",
     f"- briefs ranked: {len(brief_rows)}",
     "",

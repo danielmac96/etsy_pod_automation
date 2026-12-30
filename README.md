@@ -45,7 +45,7 @@ python scripts/06_printify_upload.py
 python scripts/07_track_stats.py
 
 # 4. Inspect anytime
-python scripts/health_check.py
+python scripts/test_pipeline.py
 ```
 
 After the first weekly cycle, `01_research.py` (no `--cold-start`) loads `listing_stats`, computes the feedback signal, and biases ~40% of next week's themes toward winners.
