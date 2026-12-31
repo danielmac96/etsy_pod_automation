@@ -66,8 +66,9 @@ Sends a **multipart HTML email** after each pipeline phase. The daily check uses
 ### `06_printify_upload.py`
 Creates Printify product drafts for every design with generated copy, and saves what check 2 shows: mockups, price and production cost. It also fills in drafts that are missing them (`mockup_sync`). It never publishes.
 - **Reads:** `pod.db` rows with copy and no draft (via `lineage_pending_for_stage('draft_create')`)
-- **Writes:** Printify draft products, UPDATEs `lineage.printify_draft_url / mockup_urls_json / price_cents / cost_cents / etsy_tags_json` + `draft_status='drafted'`, `product_failures`, `notify_context.json`
+- **Writes:** Printify draft products, UPDATEs `lineage.printify_draft_url / mockup_urls_json / price_cents / cost_cents / etsy_tags_json` + `draft_status='drafted'`, `product_failures`, `printify_create_attempts`, `notify_context.json`
 - **Failures:** a product Printify refuses (a 4xx other than 401, 403, 404, 408, 429) or whose design can't be used is a `ProductProblem`: it goes to `product_failures` with the error, waits for its own next try (`schedule.products_for_printify`) and does not fail the run. Anything else (key, shop, timeouts, 5xx, no matching variants) fails the run as before.
+- **No second draft:** a create request whose answer is lost (timeout, dropped connection or cut-off answer after connecting, 5xx, no product id) may still have made the product, so it stays in `printify_create_attempts` with the id of the image uploaded for it. Before creating that product again, 06 lists the shop's products and adopts the one that prints that image (by exact title, among unsaved drafts of the same shirt that are not on Etsy, only if Printify shows no image ids). A product saved for another row is never adopted. Several matches, or a match already on a sales channel, make it a `ProductProblem` until a person sorts it out in Printify. 06 never deletes a Printify product.
 - **APIs:** Printify
 
 ### `08_publish_etsy.py`
@@ -261,6 +262,7 @@ Nine tables, one analytical brain. `schema_migrations` is bootstrapped in code; 
 - `claude_reviews`, `shop_reports` — Claude's notes on finished products, and its weekly reports
 - `job_runs`, `schedule_heartbeat`, `daily_checks` — what the schedule ran (or skipped), when it last started, and the daily results
 - `product_failures` — products 06 could not create for a reason of their own, with the error and how many tries in a row failed
+- `printify_create_attempts` — create requests 06 sent whose outcome is not known yet, with the uploaded image's id, so the next run looks for the product before creating it again
 - `orders`, `order_items` — orders from Printify without buyer details
 - `product_checks` — latest policy and quality results per product, with a hash of the content that was checked
 

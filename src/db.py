@@ -672,6 +672,39 @@ def product_failures(conn) -> list[sqlite3.Row]:
     ))
 
 
+# ── product creations whose outcome is unknown (06) ──────────────────────────
+
+def printify_create_started(conn, lineage_id: str, image_id: str, title: str) -> None:
+    """Written right before 06 asks Printify to create this product."""
+    conn.execute(
+        "INSERT INTO printify_create_attempts(lineage_id, image_id, title, sent_at) "
+        "VALUES (?, ?, ?, ?) ON CONFLICT(lineage_id) DO UPDATE SET image_id = excluded.image_id, "
+        "title = excluded.title, sent_at = excluded.sent_at",
+        (lineage_id, str(image_id), title, _now()))
+    conn.commit()
+
+
+def printify_create_unsettled(conn, lineage_id: str) -> Optional[sqlite3.Row]:
+    """The last create request for this product, if its outcome is not known: it may have
+    made a product in Printify, so look for that one before creating again."""
+    return conn.execute("SELECT * FROM printify_create_attempts WHERE lineage_id = ?",
+                        (lineage_id,)).fetchone()
+
+
+def printify_create_settled(conn, lineage_id: str) -> None:
+    """The outcome is known: the product was created and saved, or Printify refused it."""
+    conn.execute("DELETE FROM printify_create_attempts WHERE lineage_id = ?", (lineage_id,))
+    conn.commit()
+
+
+def printify_product_ids(conn) -> set[str]:
+    """Printify product ids already saved for some product (from printify_draft_url)."""
+    from src.printify import extract_product_id
+    return {pid for (url,) in conn.execute(
+        "SELECT printify_draft_url FROM lineage WHERE printify_draft_url IS NOT NULL")
+        if (pid := extract_product_id(url))}
+
+
 # ── drawings by Claude ────────────────────────────────────────────────────────
 
 def drawings_waiting(conn) -> list[sqlite3.Row]:

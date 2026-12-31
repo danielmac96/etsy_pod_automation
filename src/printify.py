@@ -225,3 +225,73 @@ def product_review_fields(product: dict) -> dict:
     if costs:
         fields["cost_cents"] = max(costs)
     return fields
+
+
+# ── a create request whose outcome is unknown (06) ───────────────────────────
+#
+# Printify's create-product request has no idempotency key, and the repository has no
+# confirmed field for an id of our own that Printify keeps without sending it to Etsy (tags,
+# title and description all go to Etsy on publish). What does identify the product is the
+# image: 06 uploads a new image for every create request and puts its id in the product's
+# print_areas. So the image id is the key. Printify's product example shows those ids under
+# print_areas[].placeholders[].images[].id; if the listed products carry no image ids at all,
+# that shape was wrong and the exact title is used instead, more narrowly.
+
+def unclear_outcome(e: requests.RequestException | None = None, status: int | None = None) -> bool:
+    """True when a request may have reached Printify and been carried out: a timeout or
+    dropped connection after connecting, an answer cut off while it was read, or a 5xx
+    answer. A refusal (4xx) and a connection that was never made are clear: nothing was done."""
+    if e is not None:
+        # requests reads the whole answer inside post(), so a connection that drops while the
+        # body arrives raises ChunkedEncodingError or ContentDecodingError, after Printify
+        # has already done the work.
+        return isinstance(e, (requests.ConnectionError, requests.Timeout,
+                              requests.exceptions.ChunkedEncodingError,
+                              requests.exceptions.ContentDecodingError)) and not never_sent(e)
+    return status is not None and status >= 500
+
+
+def shop_products(api_key: str, shop_id: str, *, timeout: int = 60) -> list[dict]:
+    """Every product in the shop, page by page, until a page is empty, repeats or is the last."""
+    products: list[dict] = []
+    page, seen = 1, set()
+    while True:
+        r = requests.get(f"{API_BASE}/shops/{shop_id}/products.json?limit=50&page={page}",
+                         headers=headers(api_key), timeout=timeout)
+        r.raise_for_status()
+        body = r.json()
+        data = body.get("data") if isinstance(body, dict) else body
+        found = [p for p in data or [] if isinstance(p, dict) and p.get("id") not in seen]
+        seen.update(p.get("id") for p in found)
+        products.extend(found)
+        if not found or (isinstance(body, dict) and page == body.get("last_page")):
+            return products
+        page += 1
+
+
+def image_ids(product: dict) -> set[str]:
+    """Ids of the uploaded images a product prints."""
+    return {str(image["id"])
+            for area in product.get("print_areas") or [] if isinstance(area, dict)
+            for holder in area.get("placeholders") or [] if isinstance(holder, dict)
+            for image in holder.get("images") or [] if isinstance(image, dict) and image.get("id")}
+
+
+def made_by_request(products: list[dict], *, image_id: str, title: str, blueprint_id: int,
+                    known_ids: set[str]) -> list[dict]:
+    """The shop's products that an earlier create request with this image and title may have
+    made. One product means adopt it, none means it was not made, more than one is for a
+    person to sort out in Printify.
+
+    By the image id when the listed products show image ids. Otherwise by exact title, only
+    among drafts not saved for another product, not on a sales channel, and of the same shirt.
+    """
+    if any(image_ids(p) for p in products):
+        # A product already saved for another row is that row's, even if it prints this image.
+        return [p for p in products
+                if str(image_id) in image_ids(p) and str(p.get("id")) not in known_ids]
+    return [p for p in products
+            if p.get("title") == title
+            and str(p.get("id")) not in known_ids
+            and not external_of(p)
+            and p.get("blueprint_id") in (None, blueprint_id, str(blueprint_id))]
