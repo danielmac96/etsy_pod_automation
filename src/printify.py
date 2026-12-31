@@ -239,10 +239,15 @@ def product_review_fields(product: dict) -> dict:
 
 def unclear_outcome(e: requests.RequestException | None = None, status: int | None = None) -> bool:
     """True when a request may have reached Printify and been carried out: a timeout or
-    dropped connection after connecting, or a 5xx answer. A refusal (4xx) and a connection
-    that was never made are clear: nothing was done."""
+    dropped connection after connecting, an answer cut off while it was read, or a 5xx
+    answer. A refusal (4xx) and a connection that was never made are clear: nothing was done."""
     if e is not None:
-        return isinstance(e, (requests.ConnectionError, requests.Timeout)) and not never_sent(e)
+        # requests reads the whole answer inside post(), so a connection that drops while the
+        # body arrives raises ChunkedEncodingError or ContentDecodingError, after Printify
+        # has already done the work.
+        return isinstance(e, (requests.ConnectionError, requests.Timeout,
+                              requests.exceptions.ChunkedEncodingError,
+                              requests.exceptions.ContentDecodingError)) and not never_sent(e)
     return status is not None and status >= 500
 
 
@@ -282,7 +287,9 @@ def made_by_request(products: list[dict], *, image_id: str, title: str, blueprin
     among drafts not saved for another product, not on a sales channel, and of the same shirt.
     """
     if any(image_ids(p) for p in products):
-        return [p for p in products if str(image_id) in image_ids(p)]
+        # A product already saved for another row is that row's, even if it prints this image.
+        return [p for p in products
+                if str(image_id) in image_ids(p) and str(p.get("id")) not in known_ids]
     return [p for p in products
             if p.get("title") == title
             and str(p.get("id")) not in known_ids

@@ -148,6 +148,7 @@ def draft_id(conn, lid):
 
 
 @pytest.mark.parametrize("lost", [requests.ReadTimeout(), requests.ConnectionError("reset"),
+                                  requests.exceptions.ChunkedEncodingError("cut off"),
                                   500, 502, 503, "no id"])
 def test_a_product_whose_answer_was_lost_is_used_not_made_twice(conn, shop, monkeypatch, lost):
     lid = add(conn, "Lift Heavy Tee")
@@ -248,6 +249,32 @@ def test_several_matches_wait_for_a_person(conn, shop, monkeypatch):
     assert draft_id(conn, lid) == shop.products[0]["id"] and shop.creates == 1
 
 
+def test_a_match_already_on_a_sales_channel_waits_for_a_person(conn, shop, monkeypatch):
+    lid = add(conn, "Lift Heavy Tee")
+    shop.lost["Lift Heavy Tee"] = requests.ReadTimeout()
+    run_06(monkeypatch)
+    # Someone published it from Printify before the next run.
+    shop.products[0]["external"] = {"id": "123", "handle": "https://www.etsy.com/listing/123"}
+    assert run_06(monkeypatch) is None     # about this product only: the run works
+    (failure,) = db.product_failures(conn)
+    assert "sales channel" in failure["last_error"]
+    assert draft_id(conn, lid) is None and shop.creates == 1 and len(shop.products) == 1
+    assert db.printify_create_unsettled(conn, lid)
+
+
+def test_a_product_saved_for_another_row_is_not_taken(conn, shop, monkeypatch):
+    lid = add(conn, "Lift Heavy Tee")
+    shop.lost["Lift Heavy Tee"] = 502
+    run_06(monkeypatch)
+    # The product with that image is somehow saved for another row already.
+    other = add(conn, "Other Tee")
+    db.lineage_upsert(conn, other, printify_draft_url=(
+        f"https://printify.com/app/shop/1/products/{shop.products[0]['id']}/edit"))
+    assert run_06(monkeypatch) is None
+    assert draft_id(conn, lid) not in (None, shop.products[0]["id"])
+    assert draft_id(conn, other) == shop.products[0]["id"]
+
+
 def test_nothing_is_made_while_printify_cannot_be_asked(conn, shop, monkeypatch):
     lid = add(conn, "Lift Heavy Tee")
     shop.lost["Lift Heavy Tee"] = 500
@@ -268,6 +295,9 @@ def test_unclear_outcome():
     assert printify.unclear_outcome(requests.ConnectionError())
     assert not printify.unclear_outcome(requests.ConnectTimeout())
     assert not printify.unclear_outcome(requests.HTTPError())
+    # The answer was cut off while it was read, so Printify had already done the work.
+    assert printify.unclear_outcome(requests.exceptions.ChunkedEncodingError())
+    assert printify.unclear_outcome(requests.exceptions.ContentDecodingError())
     assert printify.unclear_outcome(status=500)
     assert not any(printify.unclear_outcome(status=s) for s in (400, 404, 408, 429))
 
@@ -286,6 +316,8 @@ def test_made_by_request():
     # With image ids, only the image counts: not the title, not anything else.
     assert match([product("a", image="img0"), product("b", "Other", image="img1")]) == ["b"]
     assert match([product("a", image="img0"), product("b")]) == []
+    # A product saved for another row stays that row's, even with the same image.
+    assert match([product("a", image="img1"), product("b", image="img1")], known={"a"}) == ["b"]
     # Without them, the exact title among unsaved drafts of the same shirt.
     assert match([product("a"), product("b", "T ")]) == ["a"]
     assert match([product("a")], known={"a"}) == []

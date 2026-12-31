@@ -113,7 +113,8 @@ def post(path: str, payload: dict) -> requests.Response:
 def earlier_product(pending) -> dict | None:
     """The product that an earlier create request with an unknown outcome made, or None
     when it made none. Raises NotDone when Printify can't be asked, and ProductProblem when
-    more than one product matches, so nothing is created until a person has looked."""
+    more than one product matches or the match is already on a sales channel, so nothing is
+    created until a person has looked."""
     try:
         products = printify.shop_products(PRINTIFY_KEY, SHOP_ID)
     except (requests.RequestException, ValueError) as e:
@@ -130,6 +131,13 @@ def earlier_product(pending) -> dict | None:
             f"An earlier try got no clear answer, and Printify now has {len(found)} products that it may "
             f"have created ({ids}). Nothing new is created for this design until only one of "
             f"them is left in Printify; that one is then used.")
+    if found and printify.external_of(found[0]):
+        # Someone published it outside the dashboard. Adopting it would put a live listing
+        # into Check 2, and 07 could mark it published before anyone looked at it.
+        raise ProductProblem(
+            f"An earlier try got no clear answer, and the product it made in Printify "
+            f"({found[0].get('id')}) is already on a sales channel. Nothing is created or used "
+            "for this design until that product is unpublished or deleted in Printify.")
     return found[0] if found else None
 
 
