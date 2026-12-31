@@ -36,7 +36,11 @@ def _runs(conn) -> list[tuple[str, str]]:
     out = []
     for job in schedule.JOBS:
         last = schedule.last_run(conn, job)
-        if job.name == "check" or not last or last["ok"]:
+        if job.name == "check" or not last:
+            continue
+        if last["skipped"]:
+            out.append((INFO, f"{job.title}: {last['message']}"))
+        if last["ok"]:
             continue
         why = last["message"] if last["finished_at"] else "it was cut off before it finished"
         out.append((PROBLEM, f"{job.title}: the last run failed. {why}"))
@@ -63,7 +67,21 @@ def _claude(conn) -> list[tuple[str, str]]:
 
 def _products(conn) -> list[tuple[str, str]]:
     out = []
-    if n := _late(conn, "draft_create", PRINTIFY_LATE):
+    failures = db.product_failures(conn)
+    for f in failures:
+        title = f["etsy_title"] or "(no title)"
+        if schedule.product_next_try(f) is None:
+            out.append((INFO, f"\"{title}\" could not be created in Printify and will be tried "
+                              f"again. {f['last_error']}"))
+        else:
+            out.append((PROBLEM, f"\"{title}\" could not be created in Printify {f['attempts']} "
+                                 f"times in a row, so it is tried once a day. {f['last_error']} "
+                                 "The Listings page has more."))
+    # Products that failed on their own are named above.
+    alone = {f["lineage_id"] for f in failures}
+    if n := sum(_age(r["last_updated_at"]) > PRINTIFY_LATE
+                for r in db.lineage_pending_for_stage(conn, "draft_create")
+                if r["lineage_id"] not in alone):
         out.append((PROBLEM, f"{_count(n, 'product')} could not be created in Printify for more "
                              "than a day. The log on the Schedule page says why."))
     for job in publishing.open_jobs(conn):

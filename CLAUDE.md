@@ -29,7 +29,7 @@ Daily     08_publish_etsy.py (approved products only), 07_track_stats.py, 11_dai
 ```
 
 The local app: `streamlit run scripts/approve_app.py` opens `http://localhost:8501`.
-Pages: **Check 1: Ideas**, **Check 2: Final products**, **Listings** (products on the way to Etsy, with retry), **Orders**, **Stats**, **Weekly report**, **Schedule**. Buttons on each page run the next pipeline stage as a subprocess.
+Pages: **Check 1: Ideas**, **Check 2: Final products**, **Listings** (products on the way to Etsy, with retry, and products Printify refused), **Orders**, **Stats**, **Weekly report**, **Schedule**. Buttons on each page run the next pipeline stage as a subprocess.
 
 ---
 
@@ -66,7 +66,8 @@ Sends a **multipart HTML email** after each pipeline phase. The daily check uses
 ### `06_printify_upload.py`
 Creates Printify product drafts for every design with generated copy, and saves what check 2 shows: mockups, price and production cost. It also fills in drafts that are missing them (`mockup_sync`). It never publishes.
 - **Reads:** `pod.db` rows with copy and no draft (via `lineage_pending_for_stage('draft_create')`)
-- **Writes:** Printify draft products, UPDATEs `lineage.printify_draft_url / mockup_urls_json / price_cents / cost_cents / etsy_tags_json` + `draft_status='drafted'`, `notify_context.json`
+- **Writes:** Printify draft products, UPDATEs `lineage.printify_draft_url / mockup_urls_json / price_cents / cost_cents / etsy_tags_json` + `draft_status='drafted'`, `product_failures`, `notify_context.json`
+- **Failures:** a product Printify refuses (a 4xx other than 401, 403, 404, 408, 429) or whose design can't be used is a `ProductProblem`: it goes to `product_failures` with the error, waits for its own next try (`schedule.products_for_printify`) and does not fail the run. Anything else (key, shop, timeouts, 5xx, no matching variants) fails the run as before.
 - **APIs:** Printify
 
 ### `08_publish_etsy.py`
@@ -91,6 +92,8 @@ Two passes against `pod.db`:
 - A lock file next to the database allows one run at a time. Dashboard buttons for these scripts must use `_run_job` (`run_schedule.py --now JOB`), or products can be created twice.
 - Scheduled publishing is off unless `POD_SCHEDULE_PUBLISHING=1`. It only starts 08, which enforces check 2.
 - Scripts it runs must exit non-zero when the run failed; the last printed line becomes the message.
+- A setting in `Job.optional` that is missing skips the job (`job_runs.skipped=1`, `ok=1`): it is shown as skipped and never counts towards the back-off. Only `stats` uses it, for the Etsy keys. `Job.needs` still fails the job.
+- One product's problem must not fail a job. 06 records it in `product_failures`; such a product is retried like an hourly job (next runs, then once a day after `TRIES` failures in a row) and shown on the Listings page and in the daily check.
 
 ### `10_track_orders.py`
 Reads all orders from Printify into `orders` and `order_items` (`src/orders.py`). Read-only. Never store buyer details, and don't give sales to Claude's tasks unless the owner decides so.
@@ -223,7 +226,7 @@ streamlit run scripts/approve_app.py           # the human approval UI
 | `POD_VARIANT_COLORS`, `POD_PRINT_SCALE` | 06, 09, Claude's tools (optional) | Shirt colors offered, and how much of the print area the design fills. Blank means the default |
 | `POD_SCHEDULE_PUBLISHING` | schedule (optional) | `1` lets the schedule publish approved products daily. Off by default |
 | `RESEARCH_USE_ETSY` | 01, 02 (optional) | `1` lets idea generation use Etsy listings, views and favorites. Off by default; needs Etsy's permission |
-| `ETSY_API_KEY` | 07 (01 with `RESEARCH_USE_ETSY=1`) | Etsy keystring (`x-api-key`) |
+| `ETSY_API_KEY` | 07 (01 with `RESEARCH_USE_ETSY=1`) | Etsy keystring (`x-api-key`). Without it the schedule skips the stats job |
 | `ETSY_SHARED_SECRET` | 07 (01 with `RESEARCH_USE_ETSY=1`) | Etsy shared secret; sent with the keystring as `keystring:secret`, required by Etsy since 2026-02-09 |
 | `ETSY_REFRESH_TOKEN` | 07 | Etsy OAuth refresh token (90 days); exchanged for an access token on every run |
 | `ETSY_ACCESS_TOKEN` | 07 | Etsy OAuth2 bearer token (scope `listings_r`) |
@@ -256,7 +259,8 @@ Nine tables, one analytical brain. `schema_migrations` is bootstrapped in code; 
 - `listing_stats` — append-only stats snapshots; `views_delta` / `favorites_delta` computed against the previous snapshot for the same `lineage_id`
 - `designs` — SVG drawings by Claude for approved ideas; the source of each print file
 - `claude_reviews`, `shop_reports` — Claude's notes on finished products, and its weekly reports
-- `job_runs`, `schedule_heartbeat`, `daily_checks` — what the schedule ran, when it last started, and the daily results
+- `job_runs`, `schedule_heartbeat`, `daily_checks` — what the schedule ran (or skipped), when it last started, and the daily results
+- `product_failures` — products 06 could not create for a reason of their own, with the error and how many tries in a row failed
 - `orders`, `order_items` — orders from Printify without buyer details
 - `product_checks` — latest policy and quality results per product, with a hash of the content that was checked
 

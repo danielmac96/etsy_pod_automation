@@ -41,7 +41,8 @@ def _waiting(conn, *stages: str) -> bool:
 
 
 def _products_waiting(conn) -> bool:
-    return (bool(db.drawings_waiting(conn)) or _waiting(conn, "draft_create", "mockup_sync")
+    return (bool(db.drawings_waiting(conn)) or bool(products_for_printify(conn))
+            or _waiting(conn, "mockup_sync")
             or any(quality.is_stale(conn, i) for i in db.lineage_unpublished_products(conn)))
 
 
@@ -59,6 +60,8 @@ class Job:
     needs: tuple[str, ...] = ()                     # settings that must be in .env
     work: Callable[[sqlite3.Connection], bool] = lambda conn: True
     switch: Optional[str] = None                    # setting that turns it on
+    optional: tuple[str, ...] = ()                  # without these it is skipped, not failed
+    skip_reason: str = ""
 
     @property
     def when(self) -> str:
@@ -75,8 +78,10 @@ class Job:
 # In the order they run. Claude's weekday tasks are at 9:00, 11:00 and 13:00, so their
 # results reach Printify the same day. The daily check comes last and sees the rest.
 JOBS = (
+    # The Etsy keys are optional, so without them this job is skipped and not failed.
     Job("stats", "Etsy links, views and favorites", (("07_track_stats.py",),), at=time(6),
-        needs=("ETSY_API_KEY",), work=lambda c: _waiting(c, "etsy_publish", "stats_sync")),
+        optional=("ETSY_API_KEY",), skip_reason="Etsy API keys not set",
+        work=lambda c: _waiting(c, "etsy_publish", "stats_sync")),
     Job("recheck", "Repeat the policy and quality checks", (("09_quality_checks.py", "--recheck"),),
         at=time(6), work=lambda c: bool(db.lineage_unpublished_products(c))),
     Job("products", "Print files, Printify products and checks",
@@ -110,7 +115,8 @@ def _runs(conn, job: Job, limit: int = TRIES) -> list[sqlite3.Row]:
 
 def is_due(conn, job: Job, now: datetime) -> bool:
     """A failed daily job is tried again on the next starts, up to three times. An hourly
-    job that failed three times in a row is tried once a day until it works."""
+    job that failed three times in a row is tried once a day until it works. A skipped
+    run counts as one that worked."""
     runs = _runs(conn, job)
     if not runs:
         return True
@@ -120,6 +126,30 @@ def is_due(conn, job: Job, now: datetime) -> bool:
         tried = [r for r, s in zip(runs, started) if s >= _last_time(job.at, now)]
         return not any(r["ok"] for r in tried) and len(tried) < TRIES
     return now - started[0] >= (timedelta(days=1) if failing else job.every) - SLACK
+
+
+# ── one product that keeps failing ────────────────────────────────────────────
+# A product Printify refuses fails on its own, not the products job: it is tried again at
+# the next runs and, like an hourly job, once a day after three failures in a row.
+
+def product_next_try(failure: Optional[sqlite3.Row]) -> Optional[datetime]:
+    """None means at the next run."""
+    if failure is None or failure["attempts"] < TRIES:
+        return None
+    return datetime.fromisoformat(failure["last_failed_at"]) + timedelta(days=1) - SLACK
+
+
+def product_is_due(failure: Optional[sqlite3.Row], now: datetime) -> bool:
+    next_try = product_next_try(failure)
+    return next_try is None or now >= next_try
+
+
+def products_for_printify(conn, now: datetime | None = None) -> list[sqlite3.Row]:
+    """Products ready for 06, without those waiting for their next try."""
+    now = now or datetime.now(timezone.utc)
+    failures = {f["lineage_id"]: f for f in db.product_failures(conn)}
+    return [r for r in db.lineage_pending_for_stage(conn, "draft_create")
+            if product_is_due(failures.get(r["lineage_id"]), now)]
 
 
 # ── running ───────────────────────────────────────────────────────────────────
@@ -171,16 +201,22 @@ def run_job(conn, job: Job, run=run_script) -> tuple[bool, str]:
                           (job.name, db._now())).lastrowid
     conn.commit()
     missing = [n for n in job.needs if not os.environ.get(n, "").strip()]
+    skip = [n for n in job.optional if not os.environ.get(n, "").strip()]
+    skipped = not missing and bool(skip)
     if missing:
         ok, message = False, f"Missing in .env: {', '.join(missing)}"
+        output = message
+    elif skipped:
+        ok, message = True, f"Skipped: {job.skip_reason} ({', '.join(skip)} in .env)."
         output = message
     else:
         results = [run(step) for step in job.steps]
         ok = all(worked for worked, _ in results)
         output = "\n".join(text.strip() for _, text in results)
         message = " ".join(_last_line(text) for worked, text in results if worked == ok)
-    conn.execute("UPDATE job_runs SET finished_at = ?, ok = ?, message = ?, output = ? "
-                 "WHERE run_id = ?", (db._now(), int(ok), message, output[-8000:], run_id))
+    conn.execute("UPDATE job_runs SET finished_at = ?, ok = ?, skipped = ?, message = ?, "
+                 "output = ? WHERE run_id = ?",
+                 (db._now(), int(ok), int(skipped), message, output[-8000:], run_id))
     conn.commit()
     return ok, output
 

@@ -636,6 +636,42 @@ def lineage_unpublished_products(conn) -> list[str]:
     )]
 
 
+# ── products that failed on their own (06) ────────────────────────────────────
+
+def product_failure_record(conn, lineage_id: str, error: str) -> int:
+    """One more failed try for a product that Printify refused or whose design can't
+    be used. Returns how many tries in a row have failed."""
+    now = _now()
+    conn.execute(
+        "INSERT INTO product_failures(lineage_id, attempts, last_error, first_failed_at, "
+        "last_failed_at) VALUES (?, 1, ?, ?, ?) ON CONFLICT(lineage_id) DO UPDATE SET "
+        "attempts = attempts + 1, last_error = excluded.last_error, "
+        "last_failed_at = excluded.last_failed_at",
+        (lineage_id, error[:1000], now, now))
+    conn.commit()
+    return product_failure(conn, lineage_id)["attempts"]
+
+
+def product_failure(conn, lineage_id: str) -> Optional[sqlite3.Row]:
+    return conn.execute("SELECT * FROM product_failures WHERE lineage_id = ?",
+                        (lineage_id,)).fetchone()
+
+
+def product_failure_clear(conn, lineage_id: str) -> None:
+    """After the product was created, or when the owner asks for a try at the next run."""
+    conn.execute("DELETE FROM product_failures WHERE lineage_id = ?", (lineage_id,))
+    conn.commit()
+
+
+def product_failures(conn) -> list[sqlite3.Row]:
+    """Products still waiting for Printify whose last try failed, oldest first."""
+    return list(conn.execute(
+        "SELECT f.*, l.etsy_title FROM product_failures f "
+        "JOIN lineage l ON l.lineage_id = f.lineage_id "
+        f"WHERE {_STAGE_WHERE['draft_create']} ORDER BY f.first_failed_at"
+    ))
+
+
 # ── drawings by Claude ────────────────────────────────────────────────────────
 
 def drawings_waiting(conn) -> list[sqlite3.Row]:

@@ -132,8 +132,11 @@ def status() -> str:
     lines = [f"The schedule is {'on' if is_on() else 'off'}."]
     for job in schedule.JOBS:
         missing = [n for n in job.needs if not os.environ.get(n, "").strip()]
+        skip = [n for n in job.optional if not os.environ.get(n, "").strip()]
         note = ("off, set " + job.switch + "=1 in .env to turn it on" if not job.enabled
-                else "missing in .env: " + ", ".join(missing) if missing else "ready")
+                else "missing in .env: " + ", ".join(missing) if missing
+                else "skipped until " + ", ".join(skip) + " is in .env (optional)" if skip
+                else "ready")
         lines.append(f"  {job.when:<16} {job.title}: {note}")
     conn = db.connect(db.shop_path())
     try:

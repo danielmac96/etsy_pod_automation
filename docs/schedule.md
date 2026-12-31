@@ -6,7 +6,7 @@ their own schedule, see [claude_tasks.md](claude_tasks.md).
 
 | Job | Does | When |
 |---|---|---|
-| `stats` | Finds Etsy links, saves views and favorites | Daily at 6:00 |
+| `stats` | Finds Etsy links, saves views and favorites. Skipped until the Etsy API keys are in `.env` (optional) | Daily at 6:00 |
 | `recheck` | Repeats the policy and quality checks on unpublished products | Daily at 6:00 |
 | `products` | Print files, Printify products with mockups, checks | Every hour, when something is ready |
 | `publish` | Publishes products approved at Check 2 | Daily at 17:00, **off until you switch it on** |
@@ -22,6 +22,15 @@ the same afternoon. Between your approval and 17:00 you can still undo it.
   within an hour. So after a missed 17:00, approved products are published then.
 - **Failures:** a daily job is tried up to three times that day. An hourly job that fails three
   times in a row is tried once a day until it works.
+- **One product that fails:** when Printify refuses a product (for example its title or tags),
+  or its design can't be used, only that product waits. The others carry on every hour and the
+  `products` job still counts as having worked. The product is tried again at the next runs
+  and, after three failures in a row, once a day. The **Listings** page shows it with
+  Printify's answer and has a button to try it at the next run; the daily check names it.
+  The job itself only fails for problems that are not about one product: a wrong API key or
+  shop, Printify not answering or overloaded, or no shirt matching your colors and sizes.
+- **Skipped:** without `ETSY_API_KEY` the `stats` job is skipped once a day. That is shown as
+  skipped, not as a failure, and the daily check sends no email about it.
 - **One run at a time:** the dashboard's buttons and the schedule wait for each other, so a
   product is not created twice. Scripts started by hand in a terminal skip that protection;
   use `python scripts/run_schedule.py --now products` instead.

@@ -11,6 +11,11 @@ Product economics are user-defined via env (see .env.example):
   POD_VARIANT_COLORS / POD_VARIANT_SIZES             — the enabled color × size grid;
                                                        a design skips colors it can't be seen on
   POD_PRINT_SCALE                                    — front print-area scale (0–1)
+
+A product that Printify refuses, or whose design can't be used, waits on its own with
+Printify's answer on the dashboard's Listings page; the others carry on and the run still
+counts as having worked. The run fails (exit code 1) only for problems that are not about
+one product, such as a bad API key or Printify not answering. See docs/schedule.md.
 """
 import base64
 import json
@@ -26,6 +31,7 @@ PROJECT_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 from src import db
 from src import printify
+from src import schedule
 from src.drawing import BadDrawing
 from src.print_prep import is_web, load_design, sellable_colors
 
@@ -67,8 +73,17 @@ def save_review_fields(lineage_id: str, product: dict, **extra) -> None:
     db.lineage_upsert(conn, lineage_id, **fields, **extra)
 
 
+class ProductProblem(Exception):
+    """About this one product: Printify refused it, or its design can't be used."""
+
+
+# Answers about the key, the shop or Printify itself, not about the product that was sent.
+NOT_ABOUT_THE_PRODUCT = {401, 403, 404, 408, 429}
+
+
 def post(path: str, payload: dict) -> requests.Response | None:
-    """None, after printing why, when Printify did not accept it."""
+    """None, after printing why, when Printify could not be reached or did not work.
+    Raises ProductProblem when Printify refused what was sent."""
     try:
         r = requests.post(f"{printify.API_BASE}{path}", headers=pfy_headers, json=payload,
                           timeout=120)
@@ -76,7 +91,10 @@ def post(path: str, payload: dict) -> requests.Response | None:
         print(f"Printify could not be reached ({type(e).__name__})")
         return None
     if not r.ok:
-        print(f"Printify refused {path.split('/')[-1]}: {r.status_code} {r.text}")
+        why = f"Printify refused {path.split('/')[-1]}: {r.status_code} {r.text[:500]}"
+        print(why)
+        if 400 <= r.status_code < 500 and r.status_code not in NOT_ABOUT_THE_PRODUCT:
+            raise ProductProblem(why)
         return None
     return r
 
@@ -96,10 +114,13 @@ for row in db.lineage_pending_for_stage(conn, "mockup_sync"):
         fields.pop("price_cents", None)  # keep a price edited in the dashboard
     db.lineage_upsert(conn, row["lineage_id"], **fields)
 
-candidates = db.lineage_pending_for_stage(conn, "draft_create")
+# Products that failed on their own wait for their next try (src/schedule.py).
+candidates = schedule.products_for_printify(conn)
+resting = len(db.lineage_pending_for_stage(conn, "draft_create")) - len(candidates)
 
 drafts_created = 0
-failed = 0
+failed = 0          # not about one product: the run fails
+refused = 0         # about one product: it waits, the run goes on
 draft_items: list[dict] = []
 enabled_variants: list[dict] = []
 
@@ -126,9 +147,9 @@ if candidates:
         raise SystemExit("No Printify variants match POD_VARIANT_COLORS and POD_VARIANT_SIZES "
                          "in .env, so no product was created.")
 
-for row in candidates:
-    if not enabled_variants:
-        break
+def create_product(row) -> bool:
+    """True when the draft was made, False when the run should count as failed.
+    Raises ProductProblem for a problem with this product only."""
     lineage_id = row["lineage_id"]
     etsy_title = (row["etsy_title"] or "").strip() or "shirt-design"
     etsy_description = (row["etsy_description"] or "").strip()
@@ -137,22 +158,16 @@ for row in candidates:
     except (json.JSONDecodeError, TypeError):
         etsy_tags = []
     img_url = row["image_url"] or ""
-    if not img_url:
-        print(f"Skip {lineage_id[:8]}: missing image_url")
-        continue
 
     try:
         image = load_design(img_url)
         colors = sellable_colors(image, VARIANT_COLORS, db.drawing_svg(conn, lineage_id))
     except (requests.RequestException, OSError, RuntimeError, BadDrawing) as e:
-        print(f"::warning::Skip {lineage_id[:8]}: design could not be read ({type(e).__name__})")
-        continue
+        raise ProductProblem(f"The design could not be read ({type(e).__name__}).") from None
     variants = printify.select_variants(
         all_variants, colors=colors, sizes=VARIANT_SIZES, price_cents=PRICE_CENTS)
     if not variants:
-        print(f"::warning::Skip {lineage_id[:8]}: the design can't be seen on any of "
-              f"{', '.join(VARIANT_COLORS)}")
-        continue
+        raise ProductProblem(f"The design can't be seen on any of {', '.join(VARIANT_COLORS)}.")
 
     safe_name = "".join(c if c.isalnum() or c in " -_" else "_" for c in etsy_title)[:80]
 
@@ -161,14 +176,12 @@ for row in candidates:
         **({"url": img_url} if is_web(img_url)
            else {"contents": base64.b64encode(image).decode("ascii")})})
     if img_upload is None:
-        failed += 1
-        continue
+        return False
     upload_body = img_upload.json()
     printify_image_id = upload_body.get("id")
     if not printify_image_id:
         print(f"Printify image upload missing id: {upload_body}")
-        failed += 1
-        continue
+        return False
 
     payload = printify.build_product_payload(
         title=etsy_title,
@@ -182,14 +195,12 @@ for row in candidates:
     )
     product_resp = post(f"/shops/{SHOP_ID}/products.json", payload)
     if product_resp is None:
-        failed += 1
-        continue
+        return False
     product = product_resp.json()
     pid = product.get("id")
     if not pid:
         print(f"Printify product missing id: {product}")
-        failed += 1
-        continue
+        return False
 
     draft_url = f"https://printify.com/app/shop/{SHOP_ID}/products/{pid}/edit"
 
@@ -200,13 +211,34 @@ for row in candidates:
         lineage_id, product,
         etsy_tags_json=json.dumps(printify.sanitize_etsy_tags(etsy_tags)),
     )
-    drafts_created += 1
     draft_items.append({
         "lineage_id": lineage_id,
         "etsy_title": etsy_title,
         "printify_draft_url": draft_url,
     })
     print(f"Draft created: {draft_url}")
+    return True
+
+
+for row in candidates:
+    if not enabled_variants:
+        break
+    lineage_id = row["lineage_id"]
+    if not row["image_url"]:
+        print(f"Skip {lineage_id[:8]}: missing image_url")
+        continue
+    try:
+        created = create_product(row)
+    except ProductProblem as e:
+        refused += 1
+        tries = db.product_failure_record(conn, lineage_id, str(e))
+        print(f"::warning::{lineage_id[:8]} waits for another try ({tries} failed so far): {e}")
+        continue
+    if created:
+        drafts_created += 1
+        db.product_failure_clear(conn, lineage_id)
+    else:
+        failed += 1
 
 conn.close()
 
@@ -222,6 +254,10 @@ with open("notify_context.json", "w") as f:
         "items": draft_items,
     }, f)
 
-print(f"\nDone. {drafts_created}/{len(candidates)} Printify drafts created.")
 if failed:
+    print(f"\n{drafts_created}/{len(candidates)} Printify drafts created.")
     raise SystemExit(f"{failed} of {len(candidates)} products could not be created in Printify.")
+waiting = refused + resting
+print(f"\nDone. {drafts_created}/{len(candidates)} Printify drafts created."
+      + (f" {waiting} product(s) wait for another try; the Listings page says why."
+         if waiting else ""))
