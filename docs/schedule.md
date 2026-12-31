@@ -31,6 +31,12 @@ the same afternoon. Between your approval and 17:00 you can still undo it.
   shop, Printify not answering or overloaded, or no shirt matching your colors and sizes.
 - **Skipped:** without `ETSY_API_KEY` the `stats` job is skipped once a day. That is shown as
   skipped, not as a failure, and the daily check sends no email about it.
+- **Lost answers:** when Printify takes too long to answer a new product, the connection
+  drops, or Printify answers with a server error, the product may have been made anyway. The
+  run counts as failed, and the next run first looks in your Printify shop for a product with
+  that design's uploaded image and uses it, so no second draft is made. If it finds several,
+  the product waits on the **Listings** page until you leave one of them in Printify; nothing
+  is ever deleted there for you.
 - **One run at a time:** the dashboard's buttons and the schedule wait for each other, so a
   product is not created twice. Scripts started by hand in a terminal skip that protection;
   use `python scripts/run_schedule.py --now products` instead.

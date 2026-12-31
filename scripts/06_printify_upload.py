@@ -81,22 +81,56 @@ class ProductProblem(Exception):
 NOT_ABOUT_THE_PRODUCT = {401, 403, 404, 408, 429}
 
 
-def post(path: str, payload: dict) -> requests.Response | None:
-    """None, after printing why, when Printify could not be reached or did not work.
-    Raises ProductProblem when Printify refused what was sent."""
+class NotDone(Exception):
+    """Printify could not be reached or did not work, so the run fails. `unclear` is True when
+    the request may have reached Printify and been carried out anyway (a timeout, a dropped
+    connection, a 5xx)."""
+
+    def __init__(self, why: str, unclear: bool):
+        super().__init__(why)
+        self.unclear = unclear
+
+
+def post(path: str, payload: dict) -> requests.Response:
+    """Printify's answer. Raises NotDone, after printing why, when Printify could not be
+    reached or did not work, and ProductProblem when Printify refused what was sent."""
     try:
         r = requests.post(f"{printify.API_BASE}{path}", headers=pfy_headers, json=payload,
                           timeout=120)
     except requests.RequestException as e:
-        print(f"Printify could not be reached ({type(e).__name__})")
-        return None
+        why = f"Printify could not be reached ({type(e).__name__})"
+        print(why)
+        raise NotDone(why, printify.unclear_outcome(e)) from None
     if not r.ok:
         why = f"Printify refused {path.split('/')[-1]}: {r.status_code} {r.text[:500]}"
         print(why)
         if 400 <= r.status_code < 500 and r.status_code not in NOT_ABOUT_THE_PRODUCT:
             raise ProductProblem(why)
-        return None
+        raise NotDone(why, printify.unclear_outcome(status=r.status_code))
     return r
+
+
+def earlier_product(pending) -> dict | None:
+    """The product that an earlier create request with an unknown outcome made, or None
+    when it made none. Raises NotDone when Printify can't be asked, and ProductProblem when
+    more than one product matches, so nothing is created until a person has looked."""
+    try:
+        products = printify.shop_products(PRINTIFY_KEY, SHOP_ID)
+    except (requests.RequestException, ValueError) as e:
+        why = ("Could not look in Printify for the product an earlier try may have created "
+               f"({type(e).__name__}), so it is not created again yet.")
+        print(why)
+        raise NotDone(why, unclear=True) from None
+    found = printify.made_by_request(
+        products, image_id=pending["image_id"], title=pending["title"],
+        blueprint_id=BLUEPRINT_ID, known_ids=db.printify_product_ids(conn))
+    if len(found) > 1:
+        ids = ", ".join(str(p.get("id")) for p in found[:5])
+        raise ProductProblem(
+            f"An earlier try got no clear answer, and Printify now has {len(found)} products that it may "
+            f"have created ({ids}). Nothing new is created for this design until only one of "
+            f"them is left in Printify; that one is then used.")
+    return found[0] if found else None
 
 
 # Drafts whose mockups or price were never saved, before any new drafts.
@@ -147,9 +181,30 @@ if candidates:
         raise SystemExit("No Printify variants match POD_VARIANT_COLORS and POD_VARIANT_SIZES "
                          "in .env, so no product was created.")
 
+def record_draft(lineage_id: str, product: dict, etsy_title: str, etsy_tags: list) -> None:
+    """Save a draft that exists in Printify, as made now or by an earlier try."""
+    draft_url = f"https://printify.com/app/shop/{SHOP_ID}/products/{product['id']}/edit"
+
+    # Save the draft link first, so a later failure can't create it twice.
+    db.lineage_upsert(conn, lineage_id, printify_draft_url=draft_url)
+    db.lineage_set_draft_status(conn, lineage_id, "drafted")
+    db.printify_create_settled(conn, lineage_id)
+    save_review_fields(
+        lineage_id, product,
+        etsy_tags_json=json.dumps(printify.sanitize_etsy_tags(etsy_tags)),
+    )
+    draft_items.append({
+        "lineage_id": lineage_id,
+        "etsy_title": etsy_title,
+        "printify_draft_url": draft_url,
+    })
+    print(f"Draft created: {draft_url}")
+
+
 def create_product(row) -> bool:
     """True when the draft was made, False when the run should count as failed.
-    Raises ProductProblem for a problem with this product only."""
+    Raises ProductProblem for a problem with this product only, and NotDone when
+    Printify could not be reached or did not work."""
     lineage_id = row["lineage_id"]
     etsy_title = (row["etsy_title"] or "").strip() or "shirt-design"
     etsy_description = (row["etsy_description"] or "").strip()
@@ -158,6 +213,16 @@ def create_product(row) -> bool:
     except (json.JSONDecodeError, TypeError):
         etsy_tags = []
     img_url = row["image_url"] or ""
+
+    # An earlier create request may have worked although its answer never came.
+    pending = db.printify_create_unsettled(conn, lineage_id)
+    if pending:
+        product = earlier_product(pending)
+        if product:
+            print(f"{lineage_id[:8]}: Printify had created it at an earlier try; using that draft.")
+            record_draft(lineage_id, product, etsy_title, etsy_tags)
+            return True
+        db.printify_create_settled(conn, lineage_id)   # it made none, so create it now
 
     try:
         image = load_design(img_url)
@@ -175,8 +240,6 @@ def create_product(row) -> bool:
         "file_name": f"{safe_name}.png",
         **({"url": img_url} if is_web(img_url)
            else {"contents": base64.b64encode(image).decode("ascii")})})
-    if img_upload is None:
-        return False
     upload_body = img_upload.json()
     printify_image_id = upload_body.get("id")
     if not printify_image_id:
@@ -193,30 +256,28 @@ def create_product(row) -> bool:
         image_id=printify_image_id,
         print_scale=PRINT_SCALE,
     )
-    product_resp = post(f"/shops/{SHOP_ID}/products.json", payload)
-    if product_resp is None:
-        return False
-    product = product_resp.json()
-    pid = product.get("id")
-    if not pid:
-        print(f"Printify product missing id: {product}")
+    # Until Printify's answer is clear, the next run looks for this product before creating it.
+    db.printify_create_started(conn, lineage_id, printify_image_id, etsy_title)
+    try:
+        product_resp = post(f"/shops/{SHOP_ID}/products.json", payload)
+    except ProductProblem:
+        db.printify_create_settled(conn, lineage_id)
+        raise
+    except NotDone as e:
+        if e.unclear:
+            print("Printify may have created it anyway; the next run looks for it first.")
+        else:
+            db.printify_create_settled(conn, lineage_id)
+        raise
+    try:
+        product = product_resp.json()
+    except ValueError:
+        product = None
+    if not isinstance(product, dict) or not product.get("id"):
+        print(f"Printify product missing id: {str(product)[:500]}; the next run looks for it first.")
         return False
 
-    draft_url = f"https://printify.com/app/shop/{SHOP_ID}/products/{pid}/edit"
-
-    # Save the draft link first, so a later failure can't create it twice.
-    db.lineage_upsert(conn, lineage_id, printify_draft_url=draft_url)
-    db.lineage_set_draft_status(conn, lineage_id, "drafted")
-    save_review_fields(
-        lineage_id, product,
-        etsy_tags_json=json.dumps(printify.sanitize_etsy_tags(etsy_tags)),
-    )
-    draft_items.append({
-        "lineage_id": lineage_id,
-        "etsy_title": etsy_title,
-        "printify_draft_url": draft_url,
-    })
-    print(f"Draft created: {draft_url}")
+    record_draft(lineage_id, product, etsy_title, etsy_tags)
     return True
 
 
@@ -234,6 +295,8 @@ for row in candidates:
         tries = db.product_failure_record(conn, lineage_id, str(e))
         print(f"::warning::{lineage_id[:8]} waits for another try ({tries} failed so far): {e}")
         continue
+    except NotDone:
+        created = False
     if created:
         drafts_created += 1
         db.product_failure_clear(conn, lineage_id)
