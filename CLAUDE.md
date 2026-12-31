@@ -219,6 +219,8 @@ streamlit run scripts/approve_app.py           # the human approval UI
 | `LOCAL_APP_URL` | 05 (optional) | Override the deep-link in emails (default `http://localhost:8501`) |
 | `PRINTIFY_API_KEY` | 06, 08, 10 | Printify API |
 | `PRINTIFY_SHOP_ID` | 06, 08, 10 | Printify shop ID |
+| `PRINTIFY_BLUEPRINT_ID`, `PRINTIFY_PRINT_PROVIDER_ID`, `POD_PRICE_CENTS`, `POD_VARIANT_SIZES` | 06 (optional) | The shirt, its print provider, price and sizes. Blank means the default |
+| `POD_VARIANT_COLORS`, `POD_PRINT_SCALE` | 06, 09, Claude's tools (optional) | Shirt colors offered, and how much of the print area the design fills. Blank means the default |
 | `POD_SCHEDULE_PUBLISHING` | schedule (optional) | `1` lets the schedule publish approved products daily. Off by default |
 | `RESEARCH_USE_ETSY` | 01, 02 (optional) | `1` lets idea generation use Etsy listings, views and favorites. Off by default; needs Etsy's permission |
 | `ETSY_API_KEY` | 07 (01 with `RESEARCH_USE_ETSY=1`) | Etsy keystring (`x-api-key`) |
@@ -229,6 +231,8 @@ streamlit run scripts/approve_app.py           # the human approval UI
 | `ETSY_PRODUCTION_PARTNER_CONFIRMED` | 09 + local app | Set to `1` once a production partner named "Printify" exists in the Etsy shop. Products are blocked until then |
 | `POD_PRINT_WIDTH_IN` | 09 + local app (optional) | Print area width in inches, for DPI (default 12) |
 | `POD_DB_PATH` | every script + local app | Use another database file instead of `data/shop.db` (optional) |
+
+`tests/test_settings.py` checks that every setting the code reads is in `.env.example`, and that a blank line there means the default.
 
 ---
 

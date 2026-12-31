@@ -18,7 +18,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-LOCAL_APP_URL = os.environ.get("LOCAL_APP_URL", "http://localhost:8501")
+# .env.example leaves it blank, and blank means the default.
+LOCAL_APP_URL = (os.environ.get("LOCAL_APP_URL") or "").strip().rstrip("/") or "http://localhost:8501"
 
 with open("notify_context.json") as f:
     ctx = json.load(f)

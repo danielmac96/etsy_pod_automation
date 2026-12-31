@@ -42,10 +42,8 @@ def keystring(api_key: str) -> str:
 
 
 TOKEN_URL = "https://api.etsy.com/v3/public/oauth/token"
-_CACHE_PATH = Path(os.environ.get(
-    "ETSY_TOKEN_CACHE",
-    Path(__file__).resolve().parent.parent / ".etsy_token_cache.json",
-))
+_CACHE_PATH = Path(os.environ.get("ETSY_TOKEN_CACHE", "").strip()
+                   or Path(__file__).resolve().parent.parent / ".etsy_token_cache.json")
 
 
 def _load_cached_refresh_token() -> str | None:
