@@ -41,7 +41,8 @@ def main(argv: list[str] | None = None) -> None:
                         raise SystemExit(1)
                 else:
                     for name, ok in schedule.tick(conn).items():
-                        print(f"{name}: {'done' if ok else 'failed'}")
+                        skipped = schedule.last_run(conn, schedule.BY_NAME[name])["skipped"]
+                        print(f"{name}: {'skipped' if skipped else 'done' if ok else 'failed'}")
             finally:
                 conn.close()
     except schedule.Busy as e:

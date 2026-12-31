@@ -184,6 +184,19 @@ def test_the_real_runner_runs_the_real_daily_check(conn, monkeypatch, tmp_path):
     assert [f["level"] for f in found] == ["problem"] and "PRINTIFY_API_KEY" in found[0]["message"]
 
 
+def test_the_real_runner_reports_stats_as_skipped_without_etsy_keys(conn, tmp_path):
+    # Drafted but rejected at Check 2: the stats job has work, and no other job reads it.
+    add_product(conn, FakePrintify(), status="rejected")
+    env = {**os.environ, "POD_DB_PATH": str(tmp_path / "test.db"),
+           **{k: "" for k in KEYS}, "GMAIL_USER": ""}
+    p = subprocess.run([sys.executable, str(ROOT / "scripts" / "run_schedule.py")],
+                       env=env, cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert p.returncode == 0, p.stderr
+    assert "stats: skipped" in p.stdout
+    found = json.loads(daily_check.latest(conn)["findings_json"])
+    assert not any("Etsy" in f["message"] for f in found if f["level"] == "problem")
+
+
 # ── turning it on ─────────────────────────────────────────────────────────────
 
 def test_task_files_hold_this_python_and_runner():
@@ -237,39 +250,185 @@ def test_a_stopped_publishing_run_counts_as_failed(conn, monkeypatch):
         script.main(["--check-only"])
 
 
-def test_a_product_printify_refuses_does_not_stop_the_others(conn, monkeypatch):
+def printify_run(conn, monkeypatch, *titles, refuse=(), timeout=(), status=400,
+                 colors=("White",)):
+    """Add products with these titles and run 06 against a stand-in for Printify. Products
+    named in `refuse` get `status` with Printify's error, those in `timeout` get no answer.
+    Returns the SystemExit, or None when the script ended normally."""
     import runpy
     from types import SimpleNamespace
     import requests
     from src import print_prep
-    for title in ("Bad", "Good"):
+    for title in titles:
         lid = db.lineage_create(conn, prompt_text="p", category="c")
         db.lineage_set_prompt_status(conn, lid, "approved")
         db.lineage_upsert(conn, lid, image_url="https://x/i.png", etsy_title=title,
                           etsy_description="d", etsy_tags_json='["a"]')
     monkeypatch.setattr(print_prep, "load_design", lambda url: b"png")
-    monkeypatch.setattr(print_prep, "sellable_colors", lambda *a: ["White"])
+    monkeypatch.setattr(print_prep, "sellable_colors", lambda *a: list(colors))
     product = {"id": "abc", "images": [{"src": "https://x/m.png"}],
                "variants": [{"id": 1, "is_enabled": True, "price": 2499, "cost": 900}]}
 
-    def answer(body):
-        return SimpleNamespace(ok=True, json=lambda: body, raise_for_status=lambda: None)
+    def answer(body, code=200):
+        return SimpleNamespace(ok=code < 400, status_code=code, json=lambda: body,
+                               text=json.dumps(body), raise_for_status=lambda: None)
 
     def post(url, json, **k):
         if "uploads" in url:
-            if json["file_name"] == "Bad.png":
+            if json["file_name"][:-4] in timeout:
                 raise requests.ReadTimeout()
-            return answer({"id": "img"})
+            return answer({"id": json["file_name"]})
+        if json.get("title") in refuse:
+            return answer({"code": 8150, "message": "Validation failed.",
+                           "errors": {"title": "Too long"}}, status)
         return answer(product)
 
     monkeypatch.setattr(requests, "get", lambda url, **k: answer(
         {"variants": [{"id": 1, "title": "White / M"}]} if "variants" in url else product))
     monkeypatch.setattr(requests, "post", post)
     monkeypatch.chdir(Path(os.environ["POD_DB_PATH"]).parent)
-    with pytest.raises(SystemExit, match="1 of 2"):
+    try:
         runpy.run_path(str(ROOT / "scripts" / "06_printify_upload.py"), run_name="__main__")
-    assert [r["etsy_title"] for r in db.lineage_pending_for_stage(conn, "publish_review")] == ["Good"]
-    assert [r["etsy_title"] for r in db.lineage_pending_for_stage(conn, "draft_create")] == ["Bad"]
+    except SystemExit as e:
+        return e
+    return None
+
+
+def waiting_for(conn, stage):
+    return [r["etsy_title"] for r in db.lineage_pending_for_stage(conn, stage)]
+
+
+def test_a_product_printify_does_not_answer_does_not_stop_the_others(conn, monkeypatch):
+    stopped = printify_run(conn, monkeypatch, "Bad", "Good", timeout={"Bad"})
+    assert "1 of 2" in str(stopped)          # not about one product, so the run failed
+    assert waiting_for(conn, "publish_review") == ["Good"]
+    assert waiting_for(conn, "draft_create") == ["Bad"]
+    assert db.product_failures(conn) == []
+
+
+def test_a_product_printify_refuses_waits_alone_and_the_run_works(conn, monkeypatch, capsys):
+    assert printify_run(conn, monkeypatch, "Bad", "Good", refuse={"Bad"}) is None
+    assert waiting_for(conn, "publish_review") == ["Good"]
+    (failure,) = db.product_failures(conn)
+    assert (failure["etsy_title"], failure["attempts"]) == ("Bad", 1)
+    assert "400" in failure["last_error"] and "Too long" in failure["last_error"]
+    assert "1 product(s) wait for another try" in capsys.readouterr().out.strip().splitlines()[-1]
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 429, 500, 503])
+def test_a_bad_key_or_printify_down_still_fails_the_run(conn, monkeypatch, status):
+    stopped = printify_run(conn, monkeypatch, "Bad", refuse={"Bad"}, status=status)
+    assert "1 of 1" in str(stopped)
+    assert db.product_failures(conn) == []
+
+
+def test_a_refused_product_backs_off_on_its_own(conn, monkeypatch):
+    printify_run(conn, monkeypatch, "Bad", refuse={"Bad"})
+    for tries in (2, 3):
+        assert waiting_for(conn, "draft_create") == ["Bad"]
+        assert [r["etsy_title"] for r in schedule.products_for_printify(conn)] == ["Bad"]
+        assert printify_run(conn, monkeypatch, refuse={"Bad"}) is None
+        assert db.product_failures(conn)[0]["attempts"] == tries
+    # Three in a row: once a day, like an hourly job that keeps failing.
+    assert schedule.products_for_printify(conn) == []
+    tomorrow = datetime.now(timezone.utc) + timedelta(hours=23, minutes=55)
+    assert [r["etsy_title"] for r in schedule.products_for_printify(conn, tomorrow)] == ["Bad"]
+    # Waiting, it is not sent again, while a new product is created at once.
+    assert printify_run(conn, monkeypatch, "Good", refuse={"Bad"}) is None
+    assert waiting_for(conn, "publish_review") == ["Good"]
+    assert db.product_failures(conn)[0]["attempts"] == 3
+    # Accepted at last: it goes on to Check 2 and is no longer listed.
+    db.product_failure_clear(conn, db.product_failures(conn)[0]["lineage_id"])
+    assert printify_run(conn, monkeypatch) is None
+    assert sorted(waiting_for(conn, "publish_review")) == ["Bad", "Good"]
+    assert db.product_failures(conn) == []
+
+
+def test_a_design_that_cant_be_used_waits_alone(conn, monkeypatch):
+    assert printify_run(conn, monkeypatch, "Faint", colors=()) is None
+    (failure,) = db.product_failures(conn)
+    assert "can't be seen on any of" in failure["last_error"]
+
+
+def test_a_refused_product_does_not_slow_down_the_products_job(conn):
+    bad, good = (add_idea(conn, title) for title in ("Bad", "Good"))
+    for lid in (bad, good):
+        set_check(conn, lid, "pass", "ok")        # 09 has checked them
+    for _ in range(schedule.TRIES):
+        db.product_failure_record(conn, bad, "Printify refused products.json: 400")
+    assert schedule._products_waiting(conn)               # Good is still ready
+    db.lineage_set_prompt_status(conn, good, "rejected")
+    assert not schedule._products_waiting(conn)           # Bad alone waits for tomorrow
+
+
+def add_idea(conn, title):
+    """A product with listing text, ready for Printify."""
+    lid = db.lineage_create(conn, prompt_text="p", category="c")
+    db.lineage_set_prompt_status(conn, lid, "approved")
+    db.lineage_upsert(conn, lid, image_url="https://x/i.png", etsy_title=title)
+    return lid
+
+
+# ── skipped without the optional Etsy keys ────────────────────────────────────
+
+def test_stats_without_etsy_keys_is_skipped_not_failed(conn, scripts, monkeypatch):
+    monkeypatch.setenv("ETSY_API_KEY", "")
+    add_product(conn, FakePrintify(), status="unreviewed")     # waits at Check 2
+    job = schedule.BY_NAME["stats"]
+    assert schedule.tick(conn, run=scripts)["stats"] is True
+    assert not any("07_track" in s for s in scripts.ran)
+    last = schedule.last_run(conn, job)
+    assert (last["ok"], last["skipped"]) == (1, 1)
+    assert "Etsy API keys not set" in last["message"]
+    assert not schedule.is_due(conn, job, datetime.now(timezone.utc))   # once a day
+    found = levels(conn)
+    assert "Etsy" not in found["problem"]
+    assert "Etsy links, views and favorites: Skipped: Etsy API keys not set" in found["info"]
+
+
+def test_stats_with_etsy_keys_runs_as_before(conn, scripts):
+    add_product(conn, FakePrintify(), status="unreviewed")
+    schedule.tick(conn, run=scripts)
+    assert "07_track_stats.py" in scripts.ran
+    assert schedule.last_run(conn, schedule.BY_NAME["stats"])["skipped"] == 0
+
+
+def test_skipped_runs_never_count_towards_the_back_off(conn, scripts):
+    job = schedule.Job("x", "X", (("x.py",),), every=timedelta(hours=1),
+                       optional=("NOT_SET_ANYWHERE",), skip_reason="not set")
+    for _ in range(schedule.TRIES):
+        assert schedule.run_job(conn, job, scripts)[0]
+    later = datetime.now(timezone.utc) + timedelta(minutes=55)
+    assert schedule.is_due(conn, job, later) and not scripts.ran
+
+
+def test_missing_required_setting_still_fails_when_optional_ones_are_missing(conn, scripts,
+                                                                            monkeypatch):
+    monkeypatch.setenv("PRINTIFY_API_KEY", "")
+    job = schedule.Job("x", "X", (("x.py",),), every=timedelta(hours=1),
+                       needs=("PRINTIFY_API_KEY",), optional=("NOT_SET_ANYWHERE",))
+    ok, output = schedule.run_job(conn, job, scripts)
+    assert not ok and "PRINTIFY_API_KEY" in output
+    assert schedule.last_run(conn, job)["skipped"] == 0
+
+
+def test_daily_check_names_each_product_printify_refuses(conn):
+    bad, late = add_idea(conn, "Bad"), add_idea(conn, "Late")
+    db.product_failure_record(conn, bad, "Printify refused products.json: 400 Too long")
+    old = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+    conn.execute("UPDATE lineage SET last_updated_at = ?", (old,))
+    conn.commit()
+    found = levels(conn)
+    assert '"Bad" could not be created in Printify and will be tried again. ' \
+           "Printify refused products.json: 400 Too long" in found["info"]
+    assert "1 product could not be created in Printify for more than a day" in found["problem"]
+    for _ in range(schedule.TRIES - 1):
+        db.product_failure_record(conn, bad, "Printify refused products.json: 400 Too long")
+    found = levels(conn)
+    assert '"Bad" could not be created in Printify 3 times in a row' in found["problem"]
+    assert "400 Too long" in found["problem"] and "Bad" not in found["info"]
+    db.lineage_set_prompt_status(conn, late, "rejected")
+    assert "for more than a day" not in levels(conn)["problem"]
 
 
 # ── orders ────────────────────────────────────────────────────────────────────
@@ -431,3 +590,30 @@ def test_dashboard_pages(conn, scripts, page):
         assert "is on hold" in shown
     else:
         assert app.button(key="run_publish")
+
+
+@pytest.mark.parametrize("page", ["listings", "schedule"])
+def test_dashboard_shows_refused_products_and_skipped_jobs(conn, scripts, monkeypatch, page):
+    testing = pytest.importorskip("streamlit.testing.v1")
+    import streamlit as st
+    monkeypatch.setenv("ETSY_API_KEY", "")
+    bad = add_idea(conn, "Bad")
+    for _ in range(schedule.TRIES):
+        db.product_failure_record(conn, bad, "Printify refused products.json: 400 Too long")
+    schedule.run_job(conn, schedule.BY_NAME["stats"], scripts)
+    daily_check.save(conn, daily_check.findings(conn))
+    st.cache_resource.clear()
+    app = testing.AppTest.from_file(str(ROOT / "scripts" / "approve_app.py"), default_timeout=30)
+    app.query_params["tab"] = page
+    app.run()
+    assert not app.exception
+    shown = " ".join(e.value for e in [*app.warning, *app.error, *app.info])
+    assert "400 Too long" in shown
+    if page == "listings":
+        assert "Bad" in " ".join(m.value for m in app.markdown)
+        app.button(key=f"pfy_{bad}").click().run()
+        assert db.product_failures(conn) == []
+    else:
+        assert any(e.label.startswith("Etsy links, views and favorites: daily at 06:00, skipped")
+                   for e in app.expander)
+        assert "Skipped: Etsy API keys not set" in shown

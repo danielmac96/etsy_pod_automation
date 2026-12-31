@@ -284,9 +284,30 @@ JOB_LABELS = {
 }
 
 
+def _printify_failures(conn) -> None:
+    """Products that failed on their own. The others are not held up by them."""
+    failures = pod_db.product_failures(conn)
+    if not failures:
+        return
+    st.subheader("Not in Printify yet")
+    for f in failures:
+        lid = f["lineage_id"]
+        with st.container(border=True):
+            st.markdown(f"**{f['etsy_title'] or '(no title)'}**")
+            next_try = schedule.product_next_try(f)
+            tries = f"Failed {f['attempts']} time{'' if f['attempts'] == 1 else 's'} in a row. "
+            st.write(tries + ("It is tried again at the next hourly run." if next_try is None
+                              else f"It is tried once a day, next after {_local(next_try.isoformat())}."))
+            st.warning(f["last_error"])
+            if next_try is not None and st.button("Try again at the next run", key=f"pfy_{lid}"):
+                pod_db.product_failure_clear(conn, lid)
+                st.rerun()
+
+
 def render_listings() -> None:
     st.header("On the way to Etsy")
     conn = get_conn()
+    _printify_failures(conn)
     jobs = publishing.open_jobs(conn)
     if not jobs:
         st.success("Nothing is stuck. Every product sent to Etsy has its listing link.")
@@ -416,6 +437,7 @@ def render_schedule() -> None:
     for job in JOBS:
         last = schedule.last_run(conn, job)
         result = ("off" if not job.enabled else "has not run yet" if not last
+                  else f"skipped {_local(last['finished_at'])}" if last["skipped"]
                   else f"done {_local(last['finished_at'])}" if last["ok"]
                   else f"failed {_local(last['started_at'])}" if last["finished_at"]
                   else f"started {_local(last['started_at'])}, not finished")
