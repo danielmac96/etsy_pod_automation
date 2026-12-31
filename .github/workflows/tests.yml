@@ -9,11 +9,12 @@ permissions:
 
 jobs:
   pytest:
-    # Windows too: the shop may run on a Windows computer.
+    # The shop runs on the owner's computer, which may be Windows or a Mac. Only these
+    # machines test turning the schedule on for real.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

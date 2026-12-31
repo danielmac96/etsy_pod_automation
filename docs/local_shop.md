@@ -18,7 +18,7 @@ hosted service.
 |---|---|
 | Both human checks | Dashboard on this computer: `streamlit run scripts/approve_app.py` |
 | Ideas, drawings, listing text, review, weekly report | Claude desktop scheduled tasks set to "Only on this computer" |
-| Print files, Printify, publishing, stats | Scripts on this computer, from the dashboard's buttons for now |
+| Print files, Printify, publishing, orders, stats, daily check | The schedule on this computer: [schedule.md](schedule.md) |
 | Tests | GitHub Actions |
 
 Local scheduled tasks run only while the computer is awake and the Claude app is open. A

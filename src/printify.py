@@ -1,4 +1,4 @@
-"""Thin Printify v1 API helpers shared by 06 (draft) and 08 (publish).
+"""Thin Printify v1 API helpers shared by 06 (draft), 08 (publish) and 10 (orders).
 
 Publishing through the API is what removes the manual "open Printify and
 click Publish" step: Printify pushes the product to the connected Etsy
@@ -99,6 +99,19 @@ class Client:
 
     def update_product(self, product_id: str, payload: dict) -> dict:
         return self._call("PUT", f"/shops/{self.shop_id}/products/{product_id}.json", json=payload)
+
+    def orders(self):
+        """Every order of the shop, page by page. Without a page count in the answer,
+        it reads on until a page is empty or repeats."""
+        page, seen = 1, set()
+        while True:
+            body = self._call("GET", f"/shops/{self.shop_id}/orders.json?page={page}")
+            found = [o for o in body["data"] if o["id"] not in seen]
+            seen.update(o["id"] for o in found)
+            yield from found
+            if not found or page == body.get("last_page"):
+                return
+            page += 1
 
     def publish(self, product_id: str) -> dict:
         return self._call(

@@ -14,19 +14,24 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import streamlit as st
+from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from src import db as pod_db, publishing, quality  # noqa: E402
+from src import daily_check, db as pod_db, orders, publishing, quality, schedule  # noqa: E402
 from src.print_prep import design_location  # noqa: E402
 from src.quality.panel import render_checks, render_claude_review  # noqa: E402
+from src.schedule import BY_NAME, JOBS  # noqa: E402
 
+load_dotenv(PROJECT_ROOT / ".env", override=True)  # pick up edits without a restart
 DB_PATH = str(pod_db.shop_path())
 
 
@@ -53,12 +58,12 @@ def _count(stage: str) -> int:
     return len(pod_db.lineage_pending_for_stage(get_conn(), stage))
 
 
-def _run_script(script_name: str, log_area) -> int:
+def _run_script(log_area, script_name: str, *args: str) -> int:
     """Stream a pipeline script's stdout into a Streamlit log expander."""
     proc = subprocess.Popen(
-        [sys.executable, str(PROJECT_ROOT / "scripts" / script_name)],
+        [sys.executable, str(PROJECT_ROOT / "scripts" / script_name), *args],
         cwd=PROJECT_ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, bufsize=1,
+        encoding="utf-8", errors="replace", bufsize=1, env={**os.environ, "PYTHONUTF8": "1"},
     )
     lines: list[str] = []
     for line in proc.stdout:  # type: ignore[union-attr]
@@ -73,11 +78,22 @@ def _run_chain(label: str, key: str, *scripts: str) -> None:
         log = st.expander("Log", expanded=True).empty()
         rc = 0
         for script in scripts:
-            rc = _run_script(script, log)
+            rc = _run_script(log, script)
             if rc != 0:
                 break
         (st.success if rc == 0 else st.error)(
             "Finished." if rc == 0 else f"{script} failed with exit code {rc}.")
+
+
+def _run_job(label: str, name: str) -> None:
+    """Run one of the schedule's jobs now. It waits for a scheduled run to finish, so
+    nothing is created twice."""
+    if st.button(label, key=f"run_{name}"):
+        with st.spinner("Working. This can take a few minutes."):
+            rc = _run_script(st.expander("Log", expanded=True).empty(), "run_schedule.py",
+                             "--now", name)
+        (st.success if rc == 0 else st.error)(
+            "Finished." if rc == 0 else "That did not work. The log says why.")
 
 
 def _undo_list(stage: str, set_status, label_field: str) -> None:
@@ -159,8 +175,7 @@ def render_ideas() -> None:
     if missing := _count("copy_gen"):
         st.info(f"Designs waiting for Claude's listing text: {missing}")
     if drawn or _count("draft_create"):
-        _run_chain("Create the products that are ready", "run_create",
-                   "03_print_files.py", "06_printify_upload.py", "09_quality_checks.py")
+        _run_job("Create the products that are ready", "products")
 
 
 # ── check 2: final products ───────────────────────────────────────────────────
@@ -249,12 +264,15 @@ def render_products() -> None:
         st.success("No finished products are waiting for you.")
     if _count("mockup_sync"):
         st.info("Some products have no mockups or price saved yet, so they can't be approved.")
-        _run_chain("Load missing mockups and prices", "run_mockups", "06_printify_upload.py")
+        _run_job("Load missing mockups and prices", "products")
     for r in rows:
         _product_card(r)
     _undo_list("publish", pod_db.lineage_set_publish_status, "etsy_title")
     if _count("publish"):
-        _run_chain("Publish the approved products now", "run_publish", "08_publish_etsy.py")
+        if BY_NAME["publish"].enabled:
+            st.caption(f"Approved products are published {BY_NAME['publish'].when.lower()}. "
+                       "Until then you can undo an approval above.")
+        _run_job("Publish the approved products now", "publish")
 
 
 # ── listings and results ──────────────────────────────────────────────────────
@@ -292,7 +310,7 @@ def render_listings() -> None:
                 if st.button("Save link", key=f"save_{lid}") and pasted:
                     publishing.record_live(conn, lid, pasted)
                     st.rerun()
-    _run_chain("Find links and update stats now", "run_stats", "07_track_stats.py")
+    _run_job("Find links and update stats now", "stats")
 
 
 def render_stats() -> None:
@@ -344,14 +362,94 @@ def render_report() -> None:
         st.info("There is no report yet.")
 
 
+# ── orders and schedule ───────────────────────────────────────────────────────
+
+def _local(iso: str | None) -> str:
+    return datetime.fromisoformat(iso).astimezone().strftime("%b %d, %H:%M") if iso else ""
+
+
+def render_orders() -> None:
+    st.header("Orders")
+    st.caption("Read from Printify every 3 hours. Buyer names and addresses are not stored.")
+    conn = get_conn()
+    for o in orders.need_attention(conn):
+        st.warning(f"Order {o['label']} {o['why']}. Open Orders in Printify.")
+    period = st.radio("Period", ["Last 30 days", "All time"], horizontal=True)
+    sales = orders.sales_by_design(conn, 30 if period == "Last 30 days" else None)
+    if sales:
+        cols = st.columns(3)
+        cols[0].metric("Items sold", sum(s["sold"] for s in sales))
+        cols[1].metric("Sales at list price", f"${sum(s['revenue_cents'] for s in sales) / 100:,.2f}")
+        cols[2].metric("Printify cost", f"${sum(s['cost_cents'] for s in sales) / 100:,.2f}")
+        st.caption("Estimates. Discounts, Etsy fees, taxes and shipping paid by the buyer are not "
+                   "included. Samples, orders made by hand, reprints and canceled items don't count.")
+        st.dataframe([{"Design": s["design"], "Category": s["category"], "Sold": s["sold"],
+                       "Sales": f"${s['revenue_cents'] / 100:,.2f}",
+                       "Printify cost": f"${s['cost_cents'] / 100:,.2f}"} for s in sales],
+                     use_container_width=True, hide_index=True)
+    else:
+        st.info("No sales in this period.")
+    if rows := orders.recent(conn):
+        st.subheader("Latest orders")
+        st.dataframe([{"Order": r["label"], "Date": _local(r["created_at"]), "Status": r["status"],
+                       "Items": r["items"], "Counts as a sale": bool(r["counts_as_sale"])}
+                      for r in rows], use_container_width=True, hide_index=True)
+    _run_job("Read orders now", "orders")
+
+
+def render_schedule() -> None:
+    st.header("Schedule")
+    conn = get_conn()
+    check = daily_check.latest(conn)
+    if check:
+        st.subheader("Daily check")
+        st.caption(f"Checked {_local(check['checked_at'])}")
+        found = json.loads(check["findings_json"])
+        if not found:
+            st.success("Everything ran and nothing is waiting for you.")
+        for f in found:
+            show = {"problem": st.error, "decision": st.warning}.get(f["level"], st.info)
+            show(f["message"])
+    _run_job("Check now", "check")
+
+    st.subheader("What runs without you")
+    for job in JOBS:
+        last = schedule.last_run(conn, job)
+        result = ("off" if not job.enabled else "has not run yet" if not last
+                  else f"done {_local(last['finished_at'])}" if last["ok"]
+                  else f"failed {_local(last['started_at'])}" if last["finished_at"]
+                  else f"started {_local(last['started_at'])}, not finished")
+        with st.expander(f"{job.title}: {job.when.lower()}, {result}"):
+            if not job.enabled:
+                st.write(f"To turn this on, set {job.switch}=1 in the .env file.")
+            if last:
+                st.text(last["message"] or "")
+                st.code(last["output"] or "No log.")
+    st.caption("Claude's own tasks for ideas, designs, text, review and the report run in the "
+               "Claude desktop app.")
+
+
+def _schedule_notice() -> None:
+    """In the sidebar, because a schedule that stopped can't report itself."""
+    seen = schedule.last_seen(get_conn())
+    if seen is None:
+        st.sidebar.info("The schedule is not on yet. See docs/schedule.md.")
+    elif datetime.now(timezone.utc) - seen > timedelta(hours=3):
+        st.sidebar.warning(f"The schedule last started {_local(seen.isoformat())}. After the "
+                           "computer wakes it can take an hour. If this stays, run "
+                           "`python scripts/setup_schedule.py`.")
+
+
 # ── page ──────────────────────────────────────────────────────────────────────
 
 PAGES = {
     "ideas":    ("Check 1: Ideas", render_ideas, "prompt_review"),
     "products": ("Check 2: Final products", render_products, "publish_review"),
     "listings": ("Listings", render_listings, None),
+    "orders":   ("Orders", render_orders, None),
     "stats":    ("Stats", render_stats, None),
     "report":   ("Weekly report", render_report, None),
+    "schedule": ("Schedule", render_schedule, None),
 }
 
 
@@ -370,6 +468,7 @@ page = st.sidebar.radio(
     index=list(PAGES).index(linked) if linked in PAGES else 0,
 )
 
+_schedule_notice()
 st.sidebar.caption(f"Database: `{DB_PATH}`")
 
 PAGES[page][1]()

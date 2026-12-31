@@ -61,6 +61,20 @@ def save_review_fields(lineage_id: str, product: dict, **extra) -> None:
     db.lineage_upsert(conn, lineage_id, **fields, **extra)
 
 
+def post(path: str, payload: dict) -> requests.Response | None:
+    """None, after printing why, when Printify did not accept it."""
+    try:
+        r = requests.post(f"{printify.API_BASE}{path}", headers=pfy_headers, json=payload,
+                          timeout=120)
+    except requests.RequestException as e:
+        print(f"Printify could not be reached ({type(e).__name__})")
+        return None
+    if not r.ok:
+        print(f"Printify refused {path.split('/')[-1]}: {r.status_code} {r.text}")
+        return None
+    return r
+
+
 # Drafts whose mockups or price were never saved, before any new drafts.
 for row in db.lineage_pending_for_stage(conn, "mockup_sync"):
     product_id = printify.extract_product_id(row["printify_draft_url"])
@@ -79,6 +93,7 @@ for row in db.lineage_pending_for_stage(conn, "mockup_sync"):
 candidates = db.lineage_pending_for_stage(conn, "draft_create")
 
 drafts_created = 0
+failed = 0
 draft_items: list[dict] = []
 enabled_variants: list[dict] = []
 
@@ -132,21 +147,18 @@ for row in candidates:
 
     safe_name = "".join(c if c.isalnum() or c in " -_" else "_" for c in etsy_title)[:80]
 
-    img_upload = requests.post(
-        f"{printify.API_BASE}/uploads/images.json",
-        headers=pfy_headers,
-        json={"file_name": f"{safe_name}.png",
-              **({"url": img_url} if is_web(img_url)
-                 else {"contents": base64.b64encode(image).decode("ascii")})},
-        timeout=120,
-    )
-    if not img_upload.ok:
-        print(f"Printify image upload failed: {img_upload.status_code} {img_upload.text}")
+    img_upload = post("/uploads/images.json", {
+        "file_name": f"{safe_name}.png",
+        **({"url": img_url} if is_web(img_url)
+           else {"contents": base64.b64encode(image).decode("ascii")})})
+    if img_upload is None:
+        failed += 1
         continue
     upload_body = img_upload.json()
     printify_image_id = upload_body.get("id")
     if not printify_image_id:
         print(f"Printify image upload missing id: {upload_body}")
+        failed += 1
         continue
 
     payload = printify.build_product_payload(
@@ -159,19 +171,15 @@ for row in candidates:
         image_id=printify_image_id,
         print_scale=PRINT_SCALE,
     )
-    product_resp = requests.post(
-        f"{printify.API_BASE}/shops/{SHOP_ID}/products.json",
-        headers=pfy_headers,
-        json=payload,
-        timeout=120,
-    )
-    if not product_resp.ok:
-        print(f"Printify product create failed: {product_resp.status_code} {product_resp.text}")
+    product_resp = post(f"/shops/{SHOP_ID}/products.json", payload)
+    if product_resp is None:
+        failed += 1
         continue
     product = product_resp.json()
     pid = product.get("id")
     if not pid:
         print(f"Printify product missing id: {product}")
+        failed += 1
         continue
 
     draft_url = f"https://printify.com/app/shop/{SHOP_ID}/products/{pid}/edit"
@@ -206,3 +214,5 @@ with open("notify_context.json", "w") as f:
     }, f)
 
 print(f"\nDone. {drafts_created}/{len(candidates)} Printify drafts created.")
+if failed:
+    raise SystemExit(f"{failed} of {len(candidates)} products could not be created in Printify.")

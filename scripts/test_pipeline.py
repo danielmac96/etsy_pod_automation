@@ -154,7 +154,7 @@ def pipeline_state():
     if counts["Awaiting check 2"]:
         warn(f"{counts['Awaiting check 2']} finished products awaiting check 2 — open the dashboard")
     if counts["Publish approved"]:
-        warn(f"{counts['Publish approved']} drafts approved — run 08_publish_etsy.py (or wait for Friday's workflow)")
+        warn(f"{counts['Publish approved']} drafts approved — run 08_publish_etsy.py (or wait for the schedule, docs/schedule.md)")
 
     conn.close()
 
