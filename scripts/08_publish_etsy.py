@@ -60,8 +60,9 @@ def main(argv: list[str] | None = None) -> None:
         with open("notify_context.json", "w") as f:
             json.dump({"count": len(result.live), "stage": "published", "detail": detail,
                        "items": result.live}, f)
-    # Exit 0 even with problems, so the workflow still sends the email and
-    # saves its results. The email carries the problems.
+    # Problems with single products are shown in the dashboard and are not a failed run.
+    if result.stopped:
+        raise SystemExit(f"Publishing stopped early: {result.stopped}")
 
 
 if __name__ == "__main__":

@@ -19,16 +19,17 @@ Open the database with `db.connect(db.shop_path())`. Claude's scheduled tasks wo
 ## Weekly Flow
 
 ```
-MON  01_research.py → 02_generate_prompts.py → 05_notify.py
-     [CHECK 1: approve or reject each idea in the dashboard]
-WED  Claude draws the approved ideas → 03_print_files.py → 04_generate_copy.py → 06_printify_upload.py → 05_notify.py
-     [CHECK 2: approve or reject each finished product in the dashboard]
-FRI  08_publish_etsy.py → 05_notify.py  (approved products only)
-SUN  07_track_stats.py  (auto-detects Etsy URLs by title, then syncs stats)
+Mondays   Claude's shop-ideas task
+          [CHECK 1: approve or reject each idea in the dashboard]
+Weekdays  Claude: shop-designs → shop-copy → shop-review
+Hourly    03_print_files.py → 06_printify_upload.py → 09_quality_checks.py
+          [CHECK 2: approve or reject each finished product in the dashboard]
+Daily     08_publish_etsy.py (approved products only), 07_track_stats.py, 11_daily_check.py
+3-hourly  10_track_orders.py
 ```
 
 The local app: `streamlit run scripts/approve_app.py` opens `http://localhost:8501`.
-Pages: **Check 1: Ideas**, **Check 2: Final products**, **Listings** (products on the way to Etsy, with retry), **Stats**, **Weekly report**. Buttons on each page run the next pipeline stage as a subprocess.
+Pages: **Check 1: Ideas**, **Check 2: Final products**, **Listings** (products on the way to Etsy, with retry), **Orders**, **Stats**, **Weekly report**, **Schedule**. Buttons on each page run the next pipeline stage as a subprocess.
 
 ---
 
@@ -58,7 +59,7 @@ Generates Etsy product copy (title ≤140 chars, 3-4 sentence description, 13 ta
 - **APIs:** Gemini AI
 
 ### `05_notify.py`
-Sends a **multipart HTML email** after each pipeline phase. Emails for the two checks deep-link to the matching dashboard page (`?tab=ideas`, `?tab=products`) at `LOCAL_APP_URL` (default `http://localhost:8501`).
+Sends a **multipart HTML email** after each pipeline phase. The daily check uses stage `daily`; the schedule sends no other email. Emails for the two checks deep-link to the matching dashboard page (`?tab=ideas`, `?tab=products`) at `LOCAL_APP_URL` (default `http://localhost:8501`).
 - **Reads:** `notify_context.json` (`stage`, `count`, `detail`, `items`)
 - **Stage values:** `"prompts"` (check 1) / `"drafts"` (check 2); any other stage gets a short update
 
@@ -84,6 +85,18 @@ Two passes against `pod.db`:
 - **Reads:** `pod.db`, `ETSY_API_KEY`, `ETSY_ACCESS_TOKEN`, `ETSY_SHOP_ID`
 - **Writes:** UPDATE on `lineage`, INSERT into `listing_stats`
 - **APIs:** Etsy v3
+
+### The schedule (`src/schedule.py`, `docs/schedule.md`)
+`setup_schedule.py on` makes the computer (Task Scheduler or launchd) start `run_schedule.py` every hour; `schedule.tick` runs the jobs in `schedule.JOBS` that are due and records each in `job_runs`. Add scheduled work as a `Job` there, not as a second system task.
+- A lock file next to the database allows one run at a time. Dashboard buttons for these scripts must use `_run_job` (`run_schedule.py --now JOB`), or products can be created twice.
+- Scheduled publishing is off unless `POD_SCHEDULE_PUBLISHING=1`. It only starts 08, which enforces check 2.
+- Scripts it runs must exit non-zero when the run failed; the last printed line becomes the message.
+
+### `10_track_orders.py`
+Reads all orders from Printify into `orders` and `order_items` (`src/orders.py`). Read-only. Never store buyer details, and don't give sales to Claude's tasks unless the owner decides so.
+
+### `11_daily_check.py`
+Judges the shop's state and the job runs (`src/daily_check.py`), saves `daily_checks`, and emails once through 05 when something needs the owner.
 
 ### Print files and shirt colors (`src/print_prep.py`)
 Saves and loads print files. `06` offers each product only on the colors in `POD_VARIANT_COLORS` where the design can be seen and, for Claude's drawings, all text can be read. Black lettering is not sold on black shirts.
@@ -204,8 +217,9 @@ streamlit run scripts/approve_app.py           # the human approval UI
 | `GMAIL_USER` | 05 | Gmail send address |
 | `GMAIL_APP_PASSWORD` | 05 | Gmail app password |
 | `LOCAL_APP_URL` | 05 (optional) | Override the deep-link in emails (default `http://localhost:8501`) |
-| `PRINTIFY_API_KEY` | 06, 08 | Printify API |
-| `PRINTIFY_SHOP_ID` | 06, 08 | Printify shop ID |
+| `PRINTIFY_API_KEY` | 06, 08, 10 | Printify API |
+| `PRINTIFY_SHOP_ID` | 06, 08, 10 | Printify shop ID |
+| `POD_SCHEDULE_PUBLISHING` | schedule (optional) | `1` lets the schedule publish approved products daily. Off by default |
 | `RESEARCH_USE_ETSY` | 01, 02 (optional) | `1` lets idea generation use Etsy listings, views and favorites. Off by default; needs Etsy's permission |
 | `ETSY_API_KEY` | 07 (01 with `RESEARCH_USE_ETSY=1`) | Etsy keystring (`x-api-key`) |
 | `ETSY_SHARED_SECRET` | 07 (01 with `RESEARCH_USE_ETSY=1`) | Etsy shared secret; sent with the keystring as `keystring:secret`, required by Etsy since 2026-02-09 |
@@ -238,6 +252,8 @@ Nine tables, one analytical brain. `schema_migrations` is bootstrapped in code; 
 - `listing_stats` — append-only stats snapshots; `views_delta` / `favorites_delta` computed against the previous snapshot for the same `lineage_id`
 - `designs` — SVG drawings by Claude for approved ideas; the source of each print file
 - `claude_reviews`, `shop_reports` — Claude's notes on finished products, and its weekly reports
+- `job_runs`, `schedule_heartbeat`, `daily_checks` — what the schedule ran, when it last started, and the daily results
+- `orders`, `order_items` — orders from Printify without buyer details
 - `product_checks` — latest policy and quality results per product, with a hash of the content that was checked
 
 Migration `0002_local_approval.sql` renamed the historical `notion_page_id` column to `lineage_id`, added the three status columns + Etsy copy fields, added indexes, and backfilled historical rows so the feedback signal keeps working. `0004_publish_automation.sql` added `publish_status`. `0006_two_checks.sql` added `price_cents`, `cost_cents` and `mockup_urls_json`.

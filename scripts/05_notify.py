@@ -148,7 +148,19 @@ def render_default() -> tuple[str, str, str]:
     return subject, plain, html_doc
 
 
+def render_daily() -> tuple[str, str, str]:
+    """The daily check: only sent when something needs the owner."""
+    lines = [i["message"] for i in items]
+    subject = f"[Etsy shop] {count} thing{'' if count == 1 else 's'} need{'s' if count == 1 else ''} you, {date_str}"
+    plain = "\n".join(f"- {line}" for line in lines) + f"\n\nDashboard: {LOCAL_APP_URL}/?tab=schedule"
+    rows = "".join(f'<li style="margin:0 0 8px">{_esc(line)}</li>' for line in lines)
+    return subject, plain, _shell(
+        title="Your shop today", app_link=f"{LOCAL_APP_URL}/?tab=schedule",
+        intro=detail, body_html=f'<ul style="font-size:14px;line-height:1.5">{rows}</ul>')
+
+
 renderers = {
+    "daily":   render_daily,
     "prompts": render_prompts,
     "drafts":  render_drafts,
 }
