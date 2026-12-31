@@ -30,7 +30,7 @@ _MCP_CMD_DEFAULT = "node ./mcp/etsy-mcp-server/build/index.js"
 MCP_SERVER_CMD: list[str] = shlex.split(
     os.environ.get("ETSY_MCP_CMD", _MCP_CMD_DEFAULT)
 )
-MCP_TIMEOUT = int(os.environ.get("ETSY_MCP_TIMEOUT", "30"))
+MCP_TIMEOUT = int(os.environ.get("ETSY_MCP_TIMEOUT", "").strip() or "30")
 
 
 def _call_mcp_tool(tool_name: str, arguments: dict) -> Any:

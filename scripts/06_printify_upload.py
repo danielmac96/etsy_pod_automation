@@ -35,12 +35,18 @@ PRINTIFY_KEY = os.environ["PRINTIFY_API_KEY"]
 SHOP_ID = os.environ["PRINTIFY_SHOP_ID"]
 DB_PATH = db.shop_path()
 
-BLUEPRINT_ID = int(os.environ.get("PRINTIFY_BLUEPRINT_ID", "6"))            # Gildan 5000
-PRINT_PROVIDER_ID = int(os.environ.get("PRINTIFY_PRINT_PROVIDER_ID", "99")) # Printify Choice
-PRICE_CENTS = int(os.environ.get("POD_PRICE_CENTS", "2499"))
-VARIANT_COLORS = [c for c in os.environ.get("POD_VARIANT_COLORS", "Black,White").split(",") if c.strip()]
-VARIANT_SIZES = [s for s in os.environ.get("POD_VARIANT_SIZES", "S,M,L,XL").split(",") if s.strip()]
-PRINT_SCALE = float(os.environ.get("POD_PRINT_SCALE", "0.8"))
+
+def _setting(name: str, default: str) -> str:
+    """A blank line in .env means the default, as in 09 and the Claude tools."""
+    return (os.environ.get(name) or "").strip() or default
+
+
+BLUEPRINT_ID = int(_setting("PRINTIFY_BLUEPRINT_ID", "6"))            # Gildan 5000
+PRINT_PROVIDER_ID = int(_setting("PRINTIFY_PRINT_PROVIDER_ID", "99")) # Printify Choice
+PRICE_CENTS = int(_setting("POD_PRICE_CENTS", "2499"))
+VARIANT_COLORS = [c for c in _setting("POD_VARIANT_COLORS", "Black,White").split(",") if c.strip()]
+VARIANT_SIZES = [s for s in _setting("POD_VARIANT_SIZES", "S,M,L,XL").split(",") if s.strip()]
+PRINT_SCALE = float(_setting("POD_PRINT_SCALE", "0.8"))
 
 pfy_headers = printify.headers(PRINTIFY_KEY)
 
@@ -116,6 +122,9 @@ if candidates:
     if not enabled_variants:
         print(f"No variants matched colors={VARIANT_COLORS} sizes={VARIANT_SIZES}! "
               f"Available titles: {[v.get('title') for v in all_variants[:10]]}")
+        # A failed run, so the schedule and the daily check show it.
+        raise SystemExit("No Printify variants match POD_VARIANT_COLORS and POD_VARIANT_SIZES "
+                         "in .env, so no product was created.")
 
 for row in candidates:
     if not enabled_variants:
