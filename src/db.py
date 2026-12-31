@@ -174,6 +174,7 @@ class Concept:
     differentiation_note: Optional[str] = None
     selected: bool = False
     rejection_reason: Optional[str] = None
+    research_note: Optional[str] = None
 
 
 @dataclass
@@ -280,11 +281,11 @@ def insert_concept(conn, c: Concept) -> str:
         "INSERT INTO concepts(concept_id, theme_id, concept_name, headline_text, "
         "visual_concept, style_tags_json, color_palette_hint, target_buyer, "
         "differentiation_note, evidence_listing_ids_json, selected, rejection_reason, "
-        "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "research_note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (c.concept_id, c.theme_id, c.concept_name, c.headline_text, c.visual_concept,
          json.dumps(c.style_tags), c.color_palette_hint, c.target_buyer,
          c.differentiation_note, json.dumps(c.evidence_listing_ids),
-         int(c.selected), c.rejection_reason, _now()),
+         int(c.selected), c.rejection_reason, c.research_note, _now()),
     )
     conn.commit()
     return c.concept_id
@@ -586,7 +587,7 @@ def lineage_research_context(conn, lineage_id: str) -> Optional[sqlite3.Row]:
         """
         SELECT b.headline_text, b.visual_concept, b.target_buyer, b.saturation,
                b.volume_signal, b.price_p25_usd, b.price_p75_usd,
-               c.differentiation_note, t.theme_name
+               c.differentiation_note, c.research_note, t.theme_name
         FROM lineage l
         JOIN design_briefs b ON b.brief_id = l.brief_id
         JOIN concepts c ON c.concept_id = b.concept_id
@@ -669,6 +670,28 @@ def drop_drawing(conn, lineage_id: str, svg: str) -> None:
 def drawing_svg(conn, lineage_id: str) -> Optional[str]:
     row = conn.execute("SELECT svg FROM designs WHERE lineage_id = ?", (lineage_id,)).fetchone()
     return row["svg"] if row else None
+
+
+# ── Claude's reviews and reports ──────────────────────────────────────────────
+
+def save_claude_review(conn, lineage_id: str, concerns: list[str], content_hash: str) -> None:
+    conn.execute("INSERT OR REPLACE INTO claude_reviews VALUES (?, ?, ?, ?)",
+                 (lineage_id, json.dumps(concerns), content_hash, _now()))
+    conn.commit()
+
+
+def claude_review(conn, lineage_id: str) -> Optional[sqlite3.Row]:
+    return conn.execute("SELECT * FROM claude_reviews WHERE lineage_id = ?",
+                        (lineage_id,)).fetchone()
+
+
+def save_shop_report(conn, body: str) -> None:
+    conn.execute("INSERT INTO shop_reports(body, created_at) VALUES (?, ?)", (body, _now()))
+    conn.commit()
+
+
+def latest_shop_report(conn) -> Optional[sqlite3.Row]:
+    return conn.execute("SELECT * FROM shop_reports ORDER BY report_id DESC LIMIT 1").fetchone()
 
 
 # ── listing_stats ─────────────────────────────────────────────────────────────

@@ -60,7 +60,7 @@ After the first weekly cycle, `01_research.py` (no `--cold-start`) loads `listin
 
 ## Where it runs
 
-Everything runs on your computer, and Claude's scheduled tasks add ideas, drawings and listing text through `scripts/claude_shop.py`. See [docs/local_shop.md](./docs/local_shop.md).
+Everything runs on your computer, and Claude's scheduled tasks add ideas, drawings, listing text, review notes and a weekly report through `scripts/claude_shop.py`. See [docs/local_shop.md](./docs/local_shop.md), and [docs/claude_tasks.md](./docs/claude_tasks.md) to set the tasks up.
 
 ## Etsy MCP (optional; needs `RESEARCH_USE_ETSY=1` and `ETSY_USE_MCP=1`)
 

@@ -17,7 +17,7 @@ from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
-from src import claude_work, db, drawing, print_prep  # noqa: E402
+from src import claude_work, db, drawing  # noqa: E402
 
 
 def main() -> None:
@@ -27,14 +27,10 @@ def main() -> None:
     done, removed, failed = 0, 0, 0
     drawings = db.drawings_waiting(conn)
     for row in drawings:
-        lineage_id, svg = row["lineage_id"], row["svg"]
+        lineage_id = row["lineage_id"]
         try:
-            problems = claude_work.check_drawing(row, svg).problems
-            if problems:
-                raise drawing.BadDrawing(" ".join(problems))
-            image = print_prep.save_design(lineage_id, drawing.print_file(svg))
+            image = claude_work.make_print_file(conn, row)
         except drawing.BadDrawing as e:
-            db.drop_drawing(conn, lineage_id, svg)
             removed += 1
             print(f"{lineage_id[:8]}: removed, needs a new drawing. {e}")
             continue
@@ -42,7 +38,7 @@ def main() -> None:
             failed += 1
             print(f"{lineage_id[:8]}: not finished, will be tried again. {e}")
             continue
-        if db.link_print_file(conn, lineage_id, svg, image):
+        if image:
             done += 1
             print(f"{lineage_id[:8]}: print file ready ({image})")
         else:

@@ -180,7 +180,7 @@ def test_from_drawing_to_check_2(conn, tmp_path, monkeypatch):
     run("03_print_files.py")
     name = image_url(conn, lid)
     print_png = (tmp_path / name).read_bytes()
-    assert cw.work(conn)["needs_copy"][0]["image_url"] == str((tmp_path / name).resolve())
+    assert [i["lineage_id"] for i in cw.text_to_write(conn)["items"]] == [lid]
     cw.submit_copy(conn, lid, "Same Focus Gym Shirt", checks.with_disclosures("A shirt."),
                    [f"gym tag {i}" for i in range(13)])
 
@@ -240,7 +240,7 @@ def test_a_bad_saved_drawing_is_asked_for_again(conn):
     _save_unchecked(conn, good, GOOD)
     run("03_print_files.py")
     assert image_url(conn, good) and not image_url(conn, bad)
-    assert [i["lineage_id"] for i in cw.work(conn)["needs_design"]] == [bad]
+    assert [i["lineage_id"] for i in cw.designs_to_draw(conn)["items"]] == [bad]
     assert "1 drawings had problems" in json.loads(Path("notify_context.json").read_text())["detail"]
 
 
