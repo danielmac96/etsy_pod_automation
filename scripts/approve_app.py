@@ -25,7 +25,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from src import db as pod_db, publishing, quality  # noqa: E402
 from src.print_prep import design_location  # noqa: E402
-from src.quality.panel import render_checks  # noqa: E402
+from src.quality.panel import render_checks, render_claude_review  # noqa: E402
 
 DB_PATH = str(pod_db.shop_path())
 
@@ -110,6 +110,7 @@ def _idea_card(r) -> None:
                 ("Theme", research["theme_name"]),
                 ("Buyer", research["target_buyer"]),
                 ("Why it is different", research["differentiation_note"]),
+                ("Claude's web research", research["research_note"]),
             ]
             has_market_data = research["volume_signal"] not in (None, "", "unknown")
             if has_market_data:
@@ -221,6 +222,7 @@ def _product_card(r) -> None:
             for problem in problems:
                 st.warning(problem)
             render_checks(st, conn, lid)
+            render_claude_review(st, conn, lid)
             problems += quality.publish_blockers(conn, lid)
 
             cols = st.columns(3)
@@ -330,6 +332,18 @@ def render_stats() -> None:
                "01_research.py", "02_generate_prompts.py")
 
 
+def render_report() -> None:
+    st.header("Weekly report")
+    st.caption("Written by Claude. Views and favorites are on the Stats page, because Etsy's "
+               "terms bar giving its data to an AI.")
+    report = pod_db.latest_shop_report(get_conn())
+    if report:
+        st.caption(f"Saved {report['created_at'][:10]}")
+        st.markdown(report["body"])
+    else:
+        st.info("There is no report yet.")
+
+
 # ── page ──────────────────────────────────────────────────────────────────────
 
 PAGES = {
@@ -337,6 +351,7 @@ PAGES = {
     "products": ("Check 2: Final products", render_products, "publish_review"),
     "listings": ("Listings", render_listings, None),
     "stats":    ("Stats", render_stats, None),
+    "report":   ("Weekly report", render_report, None),
 }
 
 

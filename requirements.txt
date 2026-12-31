@@ -6,6 +6,7 @@ pydantic>=2.0.0
 python-dotenv==1.0.1
 streamlit>=1.32
 pytest>=8.0.0
+mcp>=2.3,<3   # the tools Claude's scheduled tasks use
 pillow>=10.1.0
 numpy>=1.26
 # Draws SVG into print files. Pinned, so a design looks the same on every run.

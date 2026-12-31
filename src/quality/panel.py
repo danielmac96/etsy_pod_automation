@@ -1,6 +1,8 @@
 """Streamlit panel that shows a product's check results beside it."""
 from __future__ import annotations
 
+import json
+
 from src import db
 from src.quality import service
 from src.quality.checks import BLOCKING, PASS, WARN, with_disclosures
@@ -41,3 +43,16 @@ def render_checks(st, conn, lineage_id: str) -> None:
         with st.spinner("Checking…"):
             service.run_checks(conn, lineage_id)
         st.rerun()
+
+
+def render_claude_review(st, conn, lineage_id: str) -> None:
+    """Claude's second look. Advice only; it never blocks."""
+    review = db.claude_review(conn, lineage_id)
+    if not review or review["content_hash"] != service.content_hash(db.lineage_get(conn, lineage_id)):
+        st.caption("Claude has not reviewed this version.")
+        return
+    concerns = json.loads(review["concerns_json"])
+    st.caption("Claude's review: " + ("look at these before you decide" if concerns
+                                      else "nothing to point out"))
+    for concern in concerns:
+        st.text(f"💬 {concern}")

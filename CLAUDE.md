@@ -12,7 +12,7 @@ One store, one role:
 
 The Streamlit app at `scripts/approve_app.py` is the **only** human-facing UI. It reads and writes `pod.db` directly. There is no Notion integration anywhere in the codebase.
 
-Open the database with `db.connect(db.shop_path())`. Claude's scheduled tasks submit ideas, drawings (`designs` table) and listing text only through `scripts/claude_shop.py` (`src/claude_work.py`), which cannot approve or publish. Don't add a command there that can.
+Open the database with `db.connect(db.shop_path())`. Claude's scheduled tasks work only through the MCP tools in `scripts/claude_shop.py` (rules in `src/claude_work.py`), which cannot approve, reject or publish. Don't add a tool there that can, and don't give the tasks views or favorites.
 
 ---
 
@@ -28,7 +28,7 @@ SUN  07_track_stats.py  (auto-detects Etsy URLs by title, then syncs stats)
 ```
 
 The local app: `streamlit run scripts/approve_app.py` opens `http://localhost:8501`.
-Pages: **Check 1: Ideas**, **Check 2: Final products**, **Listings** (products on the way to Etsy, with retry), **Stats**. Buttons on each page run the next pipeline stage as a subprocess.
+Pages: **Check 1: Ideas**, **Check 2: Final products**, **Listings** (products on the way to Etsy, with retry), **Stats**, **Weekly report**. Buttons on each page run the next pipeline stage as a subprocess.
 
 ---
 
@@ -102,6 +102,10 @@ Streamlit single-file UI. Run with `streamlit run scripts/approve_app.py`.
 - Text and price can be edited. Edits must be saved before Approve is enabled. Edits are saved to `pod.db` only, so script 08 sends them to Printify before publishing.
 - Approvals are one item at a time on purpose: Etsy requires individual human review. Don't add bulk approval.
 - Reads and writes only through `src/db.py` helpers.
+
+### Claude's scheduled tasks (`claude_tasks/`, `docs/claude_tasks.md`)
+Five skills (`shop-ideas`, `shop-designs`, `shop-copy`, `shop-review`, `shop-report`) that run in the Claude desktop app. `scripts/setup_claude_tasks.py` installs them, the tool server and the limits in a folder outside this repository. `claude_tasks/guard.py` refuses every other tool, and Etsy as a research source. After changing a skill or the guard's skill list, run the setup again.
+- **Writes:** `lineage`, `designs`, `concepts.research_note` (shown at check 1), `claude_reviews` (advice at check 2, never blocks), `shop_reports` (dashboard page Weekly report)
 
 ### Shared modules
 - `gemini_client.py` — `generate_json(client, prompt, *, schema=..., model=..., temperature=...)` with model fallback chain. Use everywhere; do not import `google.generativeai` directly.
@@ -233,6 +237,7 @@ Nine tables, one analytical brain. `schema_migrations` is bootstrapped in code; 
 - `lineage` — one row per design candidate; carries `lineage_id` (synthetic UUID, primary key), `brief_id`, `prompt_text / image_url / printify_draft_url / etsy_listing_url`, the four status columns, the Etsy copy fields, and the price, cost and mockups shown at check 2. **System of record for human approval state.**
 - `listing_stats` — append-only stats snapshots; `views_delta` / `favorites_delta` computed against the previous snapshot for the same `lineage_id`
 - `designs` — SVG drawings by Claude for approved ideas; the source of each print file
+- `claude_reviews`, `shop_reports` — Claude's notes on finished products, and its weekly reports
 - `product_checks` — latest policy and quality results per product, with a hash of the content that was checked
 
 Migration `0002_local_approval.sql` renamed the historical `notion_page_id` column to `lineage_id`, added the three status columns + Etsy copy fields, added indexes, and backfilled historical rows so the feedback signal keeps working. `0004_publish_automation.sql` added `publish_status`. `0006_two_checks.sql` added `price_cents`, `cost_cents` and `mockup_urls_json`.
